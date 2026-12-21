@@ -72,13 +72,15 @@ async def _fetch(path: str, params: Optional[dict] = None):
     return JSONResponse(content=data, headers={"x-redapi-source": source})
 
 
-# What each layer is checked with in /health?deep=1: one small read of a community that always exists.
+# What each layer is checked with in /health?deep=1: one small read of a community that always has new posts (a quiet
+# one, like r/announcements, can have none in a day and look like a broken layer).
+_BUSY = "/r/AskReddit/new.json"
 _DEEP_CHECKS = {
-    "graphql": ("listing", "/r/announcements/new.json", {"limit": 1}),
-    "web": ("listing", "/r/announcements/new.json", {"limit": 1}),
-    "old": ("listing", "/r/announcements/new.json", {"limit": 1}),
+    "graphql": ("listing", _BUSY, {"limit": 1}),
+    "web": ("listing", _BUSY, {"limit": 1}),
+    "old": ("listing", _BUSY, {"limit": 1}),
     "json": ("about", "/r/announcements/about.json", {}),
-    "official": ("listing", "/r/announcements/new.json", {"limit": 1}),
+    "official": ("listing", _BUSY, {"limit": 1}),
 }
 
 
@@ -103,7 +105,7 @@ async def health(deep: bool = False):
         return {"status": "ok - checked by @exilonium"}
     # deep=1: is Reddit readable from this instance right now, through the layers in use; and each layer on its own.
     try:
-        _, source = await reddit_client.get_with_source("/r/announcements/new", {"limit": 1})
+        _, source = await reddit_client.get_with_source("/r/AskReddit/new", {"limit": 1})
         readable, detail = True, None
     except RedditAPIError as exc:
         readable, detail, source = False, str(exc)[:300], None

@@ -262,6 +262,14 @@ class ChainTest(unittest.TestCase):
         _, source = self.run_get("/r/SaaS/about", {})
         self.assertEqual((source, fake.calls), ("json", ["json"]))
 
+    def test_a_layer_that_cannot_do_a_read_is_not_a_failure(self):
+        fake = self.fake(old=[reddit_client.RedditAPIError("old: focused comment threads are read by the other layers", 501)],
+                         web=[[listing(post("abc123")), listing()]])
+        config.LAYERS = ["old", "web", "json"]
+        _, source = self.run_get("/r/SaaS/comments/abc123/slug/c1", {})
+        self.assertEqual((source, fake.calls), ("web", ["old", "web"]))
+        self.assertEqual(self.client._breaker("old", "thread").failures, 0)
+
     def test_spare_session_is_named(self):
         self.client._on_spare = True
         self.fake(graphql=[reddit_client.RedditAPIError("x", 502)], web=[listing(post("a"))])

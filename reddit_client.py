@@ -114,7 +114,8 @@ class RedditClient:
         self._web_remaining: Optional[str] = None  # x-ratelimit-remaining of the last web page load
         self._on_spare = False  # survives identity resets: the main session stays logged out
         self._gql = GraphQLReader()
-        self._web_budget = layers.Budget(floor=config.WEB_BUDGET_FLOOR)
+        # One budget per site: old.reddit and the new site may report separate windows for the account.
+        self._web_budgets = {"www": layers.Budget(floor=config.WEB_BUDGET_FLOOR), "old": layers.Budget(floor=config.WEB_BUDGET_FLOOR)}
         self._breakers: dict[tuple[str, str], layers.Breaker] = {}
         self._served: dict[str, int] = {}  # reads served per layer since start (x-redapi-source values)
         self._new_identity()
@@ -172,7 +173,8 @@ class RedditClient:
             "layers": config.LAYERS,
             "layersByKind": config.LAYERS_BY_KIND,
             "breakers": {f"{layer}:{kind}": b.state() for (layer, kind), b in sorted(self._breakers.items())},
-            "budgets": {"graphql": self._gql.budget.state(), "web": self._web_budget.state()},
+            "budgets": {"graphql": self._gql.budget.state(), "web": self._web_budgets["www"].state(),
+                        "old": self._web_budgets["old"].state()},
             "served": dict(self._served),
         }
 
@@ -365,6 +367,9 @@ class RedditClient:
             try:
                 data = await self._read_layer(layer, kind, path, params)
             except RedditAPIError as exc:
+                if exc.status_code == 501:  # this layer has no way to do this read (e.g. old: focused comments)
+                    trail.append(f"{layer}:n/a")
+                    return None
                 if exc.status_code == 404:
                     trail.append(f"{layer}:404")
                     soft_layers.append(layer)
@@ -631,10 +636,10 @@ class RedditClient:
         """One signed-in page load. Raises RedditAPIError with the status (403 for the block page, 404 for a missing
         page). A 429 waits for Retry-After once. Logs when the account's window runs low; at WEB_BUDGET_FLOOR left it
         stops (429) so the next layer reads instead of running the account into Reddit's limit."""
-        if self._web_budget.exhausted():
-            raise RedditAPIError(f"web: page-load budget used up (resets in {self._web_budget.resets_in()} s)",
-                                 status_code=429)
-        wait = self._web_budget.wait_seconds()
+        budget = self._web_budgets["old" if url.startswith("https://old.reddit.com") else "www"]
+        if budget.exhausted():
+            raise RedditAPIError(f"web: page-load budget used up (resets in {budget.resets_in()} s)", status_code=429)
+        wait = budget.wait_seconds()
         if wait:
             await asyncio.sleep(wait)
         for attempt in range(2):
@@ -650,7 +655,7 @@ class RedditClient:
                 raise RedditAPIError(f"web: transport {type(exc).__name__}") from None
             remaining = resp.headers.get("x-ratelimit-remaining")
             self._web_remaining = remaining
-            self._web_budget.update(resp.headers)
+            budget.update(resp.headers)
             try:
                 if remaining is not None and float(remaining) < 20:
                     print(f"redapi: web window low ({remaining} left, resets in {resp.headers.get('x-ratelimit-reset')} s)", flush=True)

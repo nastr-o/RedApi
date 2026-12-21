@@ -287,10 +287,12 @@ def android_app_headers() -> dict:
 
 
 # --- Reading layers (layers.py) ----------------------------------------------
-# Order in which post reads (listings, search, threads, posts by id) try the layers. Names: official, graphql, web,
-# json. Community about/rules keep their own order (layers.layer_order). Default: today's proven path (signed-in web
-# pages), with GraphQL reachable through /probe and /health?deep=1 only, until it has proved itself from Render.
-LAYERS = [n.strip() for n in os.environ.get("REDAPI_LAYERS", "web,json").split(",") if n.strip()]
+# Order in which post reads (listings, search, threads, posts by id) try the layers. Names: official, graphql, old, web,
+# json. Community about/rules keep their own order (layers.layer_order). Default (measured from Render 2026-12-21):
+# old.reddit first (listings 2x faster, threads 3x with twice the comments, search 1 page load instead of ~30 and the
+# time window honoured), the new site's pages as its fallback. GraphQL is refused from Render's address, so it is only
+# checked (/probe, /health?deep=1). REDAPI_LAYERS (and REDAPI_LAYERS_<KIND>) on Render override this.
+LAYERS = [n.strip() for n in os.environ.get("REDAPI_LAYERS", "old,web,json").split(",") if n.strip()]
 
 # A layer that fails this many reads in a row (per kind of read) is skipped for BREAKER_COOLDOWN seconds, then one read
 # tries it again.
