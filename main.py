@@ -95,7 +95,8 @@ async def _layer_checks() -> dict:
     results = await asyncio.gather(*(reddit_client.probe(n, *_DEEP_CHECKS[n]) for n in names))
     out = {}
     for name, r in zip(names, results):
-        out[name] = {"ok": r["ok"], "ms": r["ms"], **({"detail": r.get("error") or r.get("reason")} if not r["ok"] else {})}
+        out[name] = {"ok": r["ok"], "ms": r["ms"], **({"detail": r.get("error") or r.get("reason")} if not r["ok"] else {}),
+                     **({"rateLimited": True} if r.get("rateLimited") else {})}
     return out
 
 
@@ -117,7 +118,8 @@ async def health(deep: bool = False):
         "detail": detail,
         "servedBy": source,
         # Readable, but not through the first layer in REDAPI_LAYERS: a fallback is carrying the reads.
-        "onFallback": bool(readable and primary and not checks[primary]["ok"]),
+        # The first layer is failing (not just out of its request window for a few minutes): a fallback carries reads.
+        "onFallback": bool(readable and primary and not checks[primary]["ok"] and not checks[primary].get("rateLimited")),
         "layerChecks": checks,
         **reddit_client.status(),
     }
