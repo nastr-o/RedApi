@@ -118,6 +118,7 @@ class RedditClient:
         self._web_budgets = {"www": layers.Budget(floor=config.WEB_BUDGET_FLOOR), "old": layers.Budget(floor=config.WEB_BUDGET_FLOOR)}
         self._breakers: dict[tuple[str, str], layers.Breaker] = {}
         self._served: dict[str, int] = {}  # reads served per layer since start (x-redapi-source values)
+        self._page_loads: dict[str, int] = {}  # page loads per host since start
         # The page layers (web, old) have their own connection: an identity reset on the JSON tiers (which happens on
         # every refused oauth read) must not swap or close the connection a page read is using.
         self._web_http = cffi.AsyncSession(
@@ -191,6 +192,7 @@ class RedditClient:
             "budgets": {"graphql": self._gql.budget.state(), "web": self._web_budgets["www"].state(),
                         "old": self._web_budgets["old"].state()},
             "served": dict(self._served),
+            "pageLoads": dict(self._page_loads),
         }
 
     # ---------------------------------------------------------------- token
@@ -622,6 +624,7 @@ class RedditClient:
         settings, to find out what Reddit accepts from this instance."""
         captured: Optional[list] = [] if raw else None
         started = time.monotonic()
+        loads_before = dict(self._page_loads)
         out: dict[str, Any] = {"layer": layer, "kind": kind, "path": path}
         reader = None
         if layer == "graphql" and variant:
@@ -648,6 +651,8 @@ class RedditClient:
             if exc.status_code == 429:
                 out["rateLimited"] = True
         out["ms"] = int((time.monotonic() - started) * 1000)
+        out["pageLoads"] = {h: n - loads_before.get(h, 0) for h, n in self._page_loads.items() if n != loads_before.get(h, 0)}
+        out["budgetsAfter"] = {"www": self._web_budgets["www"].state(), "old": self._web_budgets["old"].state()}
         if raw:
             out["raw"] = captured
         return out
@@ -675,6 +680,7 @@ class RedditClient:
                     await asyncio.sleep(config.BACKOFF_BASE_SECONDS)
                     continue
                 raise RedditAPIError(f"web: transport {type(exc).__name__}") from None
+            self._page_loads[url.split("/")[2]] = self._page_loads.get(url.split("/")[2], 0) + 1
             remaining = resp.headers.get("x-ratelimit-remaining")
             self._web_remaining = remaining
             budget.update(resp.headers)
