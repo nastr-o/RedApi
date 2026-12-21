@@ -173,7 +173,7 @@ class Budget:
         return max(0, int(self.reset_at - self._clock()))
 
     def state(self) -> dict:
-        return {"remaining": self.remaining, "resetsInSeconds": self.resets_in()}
+        return {"remaining": self.remaining, "used": self.used, "resetsInSeconds": self.resets_in()}
 
 
 # ------------------------------------------------------------------ answer checks

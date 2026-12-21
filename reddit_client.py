@@ -625,6 +625,8 @@ class RedditClient:
             out.update(ok=verdict == "ok", verdict=verdict, reason=reason or None, data=data)
         except RedditAPIError as exc:
             out.update(ok=False, verdict="error", status=exc.status_code, error=str(exc)[:300])
+            if exc.status_code == 429:
+                out["rateLimited"] = True
         out["ms"] = int((time.monotonic() - started) * 1000)
         if raw:
             out["raw"] = captured
