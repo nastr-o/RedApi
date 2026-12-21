@@ -44,7 +44,8 @@ def _snippet(resp: Any) -> str:
 
 class GraphQLReader:
     def __init__(self, profile: Optional[str] = None, http2: bool = False, token_flow: str = "loid") -> None:
-        """`profile`, `http2`, `token_flow` ("loid" or "web") are for /probe experiments; the layer uses the defaults."""
+        """`profile`, `http2`, `token_flow` ("loid", "web" or "session") are for /probe experiments; the layer uses the
+        defaults."""
         self._fixed_profile = profile
         self._http_version = None if http2 else "v1"
         self.token_flow = token_flow
@@ -104,9 +105,45 @@ class GraphQLReader:
             raise GraphQLError(f"graphql: web token: no token_v2 ({r2.status_code})", "refused", 403)
         return tok
 
+    async def _session_token(self) -> str:
+        """An app token minted from the throwaway account's session cookie (token flow "session"): signed in, so it
+        works where logged-out reads are refused (datacenter addresses), but it spends the account's standing."""
+        cookie = config.REDDIT_SESSION_COOKIE
+        if not cookie:
+            raise GraphQLError("graphql: no session cookie configured", "refused", 503)
+        last = ""
+        for client_id in config.ANDROID_CLIENT_IDS:
+            try:
+                resp = await self._http.post(
+                    config.SESSION_TOKEN_URL,
+                    headers={**self._headers, "Cookie": f"reddit_session={cookie}"},
+                    auth=(client_id, ""),
+                    data=json.dumps({"scopes": ["*", "email", "pii"]}),
+                )
+            except RequestException as exc:
+                last = f"transport {type(exc).__name__}"
+                continue
+            if resp.status_code != 200:
+                last = f"{resp.status_code} {_snippet(resp)}"
+                continue
+            try:
+                token = resp.json()["access_token"]
+            except (ValueError, KeyError, TypeError):
+                last = "token answer without access_token"
+                continue
+            self._session_headers = {
+                k: resp.headers[k] for k in ("x-reddit-loid", "x-reddit-session") if resp.headers.get(k)
+            }
+            return token
+        raise GraphQLError(f"graphql: session token refused ({last})", "refused", 403)
+
     async def _get_token(self) -> str:
         async with self._lock:
             if self._token and time.monotonic() < self._token_expires:
+                return self._token
+            if self.token_flow == "session":
+                self._token = await self._session_token()
+                self._token_expires = time.monotonic() + 3000
                 return self._token
             if self.token_flow == "web":
                 try:

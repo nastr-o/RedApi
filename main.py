@@ -139,7 +139,7 @@ async def probe(request: Request):
     /probe?layer=web&what=search&q=crm&sort=new&t=month&limit=25[&sub=SaaS]
     /probe?layer=graphql&what=thread&id=abc123   /probe?layer=graphql&what=by_id&ids=t3_a,t3_b
     /probe?layer=graphql&what=about&sub=SaaS     add &raw=1 for GraphQL's own answers (to save as test fixtures).
-    GraphQL experiments: &tls=<curl_cffi profile> &http2=1 &token=loid|web run the read on a throwaway reader."""
+    GraphQL experiments: &tls=<curl_cffi profile> &http2=1 &token=loid|web|session run the read on a throwaway reader."""
     q = dict(request.query_params)
     layer, what = q.get("layer", ""), q.get("what", "")
     if layer not in ("graphql", "web", "json", "official") or what not in _PROBE_PATHS:
@@ -149,8 +149,8 @@ async def probe(request: Request):
     except KeyError as exc:
         raise HTTPException(400, f"missing parameter {exc}")
     variant = {k: q[k] for k in ("tls", "http2", "token") if q.get(k)}
-    if variant.get("token") not in (None, "loid", "web"):
-        raise HTTPException(400, "token: loid|web")
+    if variant.get("token") not in (None, "loid", "web", "session"):
+        raise HTTPException(400, "token: loid|web|session")
     return await reddit_client.probe(layer, what, path, params, raw=q.get("raw") in ("1", "true"), variant=variant or None)
 
 
