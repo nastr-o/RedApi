@@ -149,11 +149,13 @@ stops every read:
 | `json` | the JSON API tiers (oauth / www / old) | community about and rules, users, anything else; post reads only without a cookie |
 
 - **Order**: `REDAPI_LAYERS` (default `old,web,json`) for post reads, `REDAPI_LAYERS_<KIND>` (LISTING, SEARCH, THREAD,
-  BY_ID) per kind. Measured from Render (2026-12-21), a first-scan-shaped burst (6 listings + 3 searches of 100): web
+  BY_ID) per kind. By default listings and posts by id go `web,old,json` (unless `REDAPI_LAYERS` is set): a real first
+  scan (12 communities read 2-3 pages deep, 31 listing reads) used old.reddit's whole window ~70 s in on listings, where
+  it saves little, so searches and threads (one old.reddit page instead of ~30, twice the comments) keep it. Measured from Render (2026-12-21), a first-scan-shaped burst (6 listings + 3 searches of 100): web
   only 62.6 s, 675 posts, ~267 window units; old first 26.6 s, 754 posts (search honours the time window and returns
   up to 100), ~40 units. GraphQL is refused from Render's address (every TLS profile, HTTP version and token tried).
 - **Windows**: old.reddit ~100 units per 10 minutes, the new site ~550; a page load costs ~2. Below 30 units left,
-  old.reddit serves searches only (one search there replaces ~30 page loads on the new site). About and rules always go to
+  old.reddit serves searches and threads only (one search there replaces ~30 page loads on the new site). About and rules always go to
   `json` first (exact 403/404 answers for private and banned communities), with `graphql` standing in for about.
 - **Skipping a failing layer**: 3 failed reads in a row (per layer and kind of read) skip that layer for 15 minutes,
   then one read tries it again (`REDAPI_BREAKER_THRESHOLD`, `REDAPI_BREAKER_COOLDOWN`). When nothing else answers, the
@@ -170,7 +172,7 @@ stops every read:
   failure. An outdated GraphQL query id is reported as `hash-outdated` (update `HASHES` in `reddit_gql.py`).
 - **Which layer answered**: every response has `x-redapi-source` (`graphql`, `web`, `web-spare`, `json`, `official`,
   `+cache`, `stale-cache`). `/health?deep=1` adds `layerChecks` (each layer tried on its own; GraphQL always, even when
-  not in `REDAPI_LAYERS`), `onFallback`, `breakers`, `budgets` and `served` (reads per source since start).
+  not in `REDAPI_LAYERS`), `onFallback` with `fallbackFor` (the first layers, of any kind of read, that fail), `breakers`, `budgets` and `served` (reads per source since start).
 - **`/probe`** (key required): one read through one layer, no cache or fallback, e.g.
   `/probe?layer=graphql&what=listing&sub=SaaS&sort=new&limit=25`, `what=search&q=…`, `what=thread&id=…`,
   `what=by_id&ids=t3_a,t3_b`, `what=about&sub=…`; `&raw=1` adds GraphQL's own answers.
