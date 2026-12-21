@@ -403,7 +403,8 @@ class RedditClient:
                         soft = (layer, None, exc)
                     return None
                 statuses.append(exc.status_code)
-                breaker.failure(str(exc))
+                if exc.status_code != 429:  # out of its window isn't broken: the budget already keeps it out until reset
+                    breaker.failure(str(exc))
                 trail.append(f"{layer}:{str(exc)[:110]}")
                 return None
             verdict, reason = layers.check(kind, data)

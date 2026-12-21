@@ -270,6 +270,15 @@ class ChainTest(unittest.TestCase):
         self.assertEqual((source, fake.calls), ("web", ["old", "web"]))
         self.assertEqual(self.client._breaker("old", "thread").failures, 0)
 
+    def test_rate_limits_do_not_skip_a_layer(self):
+        limited = reddit_client.RedditAPIError("old: page-load budget used up (resets in 60 s)", 429)
+        config.LAYERS = ["old", "web", "json"]
+        self.fake(old=[limited], web=[listing(post("a"))])
+        for i in range(config.BREAKER_THRESHOLD + 1):
+            _, source = self.run_get(params={"limit": 5, "after": f"t3_{i}"})
+            self.assertEqual(source, "web")
+        self.assertEqual(self.client._breaker("old", "listing").failures, 0)
+
     def test_spare_session_is_named(self):
         self.client._on_spare = True
         self.fake(graphql=[reddit_client.RedditAPIError("x", 502)], web=[listing(post("a"))])
