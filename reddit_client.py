@@ -672,9 +672,11 @@ class RedditClient:
         """One signed-in page load. Raises RedditAPIError with the status (403 for the block page, 404 for a missing
         page). A 429 waits for Retry-After once. Logs when the account's window runs low; at WEB_BUDGET_FLOOR left it
         stops (429) so the next layer reads instead of running the account into Reddit's limit."""
-        budget = self._web_budgets["old" if url.startswith("https://old.reddit.com") else "www"]
+        site = "old" if url.startswith("https://old.reddit.com") else "www"
+        budget = self._web_budgets[site]
         if budget.exhausted():
-            raise RedditAPIError(f"web: page-load budget used up (resets in {budget.resets_in()} s)", status_code=429)
+            raise RedditAPIError(f"{'old' if site == 'old' else 'web'}: page-load budget used up (resets in {budget.resets_in()} s)",
+                                 status_code=429)
         wait = budget.wait_seconds()
         if wait:
             await asyncio.sleep(wait)
