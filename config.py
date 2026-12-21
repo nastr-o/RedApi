@@ -335,6 +335,9 @@ WEB_BUDGET_FLOOR = 15
 OLD_THREAD_COMMENTS = 200  # comments asked for on a thread page
 OLD_MAX_SEARCH_PAGES = 2  # search result pages per read (up to 100 results each)
 OLD_MAX_TEXT_FILLS = 10  # thread pages loaded per listing read for self posts the subreddit search didn't have
+# old.reddit allows ~100 page loads per 10 minutes (the new site ~550). A search there costs 1 page load instead of ~30 on
+# the new site, a listing 2 instead of ~5: below this many left, only searches use old.reddit and the rest goes to web.
+OLD_SEARCH_RESERVE = 30
 
 # Per kind of read, an order that overrides REDAPI_LAYERS, e.g. REDAPI_LAYERS_THREAD=web,old,graphql.
 LAYERS_BY_KIND = {

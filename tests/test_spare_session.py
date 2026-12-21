@@ -45,7 +45,7 @@ class SpareSessionTest(unittest.TestCase):
 
     def _client(self, responses):
         client = reddit_client.RedditClient()
-        client._http = _Http(responses)
+        client._web_http = _Http(responses)
         return client
 
     def test_login_redirect_switches_to_the_spare_once(self):
@@ -53,10 +53,10 @@ class SpareSessionTest(unittest.TestCase):
         client = self._client([_Resp("https://www.reddit.com/login/?dest=x"), _Resp("https://www.reddit.com/r/x/")])
         text = asyncio.run(client._web_get("https://www.reddit.com/r/x/"))
         self.assertEqual(text, "<html>ok</html>")
-        self.assertEqual(client._http.cookies, ["main-cookie", "spare-cookie"])
+        self.assertEqual(client._web_http.cookies, ["main-cookie", "spare-cookie"])
         self.assertEqual(client.status()["session"], "spare")
         # A second logout has nowhere to go: it is reported as before.
-        client._http = _Http([_Resp("https://www.reddit.com/login/")])
+        client._web_http = _Http([_Resp("https://www.reddit.com/login/")])
         with self.assertRaises(reddit_client.RedditAPIError):
             asyncio.run(client._web_get("https://www.reddit.com/r/x/"))
 

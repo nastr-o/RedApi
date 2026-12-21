@@ -118,6 +118,13 @@ class RedditClient:
         self._web_budgets = {"www": layers.Budget(floor=config.WEB_BUDGET_FLOOR), "old": layers.Budget(floor=config.WEB_BUDGET_FLOOR)}
         self._breakers: dict[tuple[str, str], layers.Breaker] = {}
         self._served: dict[str, int] = {}  # reads served per layer since start (x-redapi-source values)
+        # The page layers (web, old) have their own connection: an identity reset on the JSON tiers (which happens on
+        # every refused oauth read) must not swap or close the connection a page read is using.
+        self._web_http = cffi.AsyncSession(
+            impersonate=random.choice(config.TLS_IMPERSONATE),
+            timeout=config.REQUEST_TIMEOUT,
+            allow_redirects=False,
+        )
         self._new_identity()
 
     def _new_identity(self) -> None:
@@ -136,12 +143,19 @@ class RedditClient:
         self._device_id = str(uuid.uuid4())
 
     async def _reset_identity(self) -> None:
+        """A new identity for the JSON tiers. The old connection is closed a minute later, not now: reads running in
+        parallel may still be using it (closing it under them broke them, 2026-12-21)."""
         old = self._http
         self._new_identity()
-        try:
-            await old.close()
-        except Exception:  # an already broken session must not stop the reset
-            pass
+
+        async def close_later() -> None:
+            await asyncio.sleep(60)
+            try:
+                await old.close()
+            except Exception:  # an already broken session must not matter
+                pass
+
+        asyncio.get_running_loop().create_task(close_later())
 
     def _self_heal(self) -> None:
         """2026-10-31: one instance was refused on every read all morning while the same code read fine from elsewhere and
@@ -157,6 +171,7 @@ class RedditClient:
 
     async def aclose(self) -> None:
         await self._http.close()
+        await self._web_http.close()
         await self._gql.aclose()
 
     def status(self) -> dict:
@@ -468,6 +483,11 @@ class RedditClient:
         window), parsed by reddit_old. Its markup is old and stable and different from the new site's."""
         if not config.REDDIT_SESSION_COOKIE:
             raise RedditAPIError("old: no session cookie configured", status_code=503)
+        budget = self._web_budgets["old"]
+        if kind != "search" and budget.remaining is not None and not budget.exhausted() and budget.resets_in() \
+                and budget.remaining < config.OLD_SEARCH_RESERVE:
+            raise RedditAPIError(f"old: last {int(budget.remaining)} page loads kept for searches "
+                                 f"(resets in {budget.resets_in()} s)", status_code=429)
 
         async def page(url: str, query: dict) -> str:
             text = await self._web_get(url, query)
@@ -648,7 +668,7 @@ class RedditClient:
             try:
                 # Redirects are followed (a post URL without its slug redirects to the full one); a login page means
                 # the session is gone.
-                resp = await self._http.get(url, params=params or {}, allow_redirects=True, max_redirects=3,
+                resp = await self._web_http.get(url, params=params or {}, allow_redirects=True, max_redirects=3,
                                             cookies={"reddit_session": config.REDDIT_SESSION_COOKIE})
             except RequestException as exc:
                 if attempt == 0:

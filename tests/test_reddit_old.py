@@ -199,3 +199,26 @@ class OldListingMerge(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SearchReserve(unittest.TestCase):
+    def test_low_window_keeps_old_for_searches(self):
+        config.REDDIT_SESSION_COOKIE, saved = "cookie", config.REDDIT_SESSION_COOKIE
+        try:
+            client = reddit_client.RedditClient()
+            client._web_budgets["old"].update({"x-ratelimit-remaining": "20", "x-ratelimit-used": "80", "x-ratelimit-reset": "300"})
+            loaded = []
+
+            async def fake_web_get(url, params=None):
+                loaded.append(url)
+                return SEARCH
+
+            client._web_get = fake_web_get
+            with self.assertRaises(reddit_client.RedditAPIError) as caught:
+                asyncio.run(client._read_layer("old", "listing", "/r/SaaS/new.json", {"limit": 2}))
+            self.assertEqual(caught.exception.status_code, 429)
+            self.assertEqual(loaded, [])
+            data = asyncio.run(client._read_layer("old", "search", "/search.json", {"q": "crm", "limit": 2}))
+            self.assertEqual(len(data["data"]["children"]), 2)
+        finally:
+            config.REDDIT_SESSION_COOKIE = saved

@@ -279,3 +279,22 @@ class ChainTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdentityResetTest(unittest.TestCase):
+    def test_reset_does_not_close_the_connection_under_running_reads(self):
+        client = reddit_client.RedditClient()
+        closed = []
+
+        class Session:
+            async def close(self):
+                closed.append(True)
+
+        async def run():
+            client._http = Session()
+            web_before = client._web_http
+            await client._reset_identity()
+            self.assertEqual(closed, [], "not closed at once")
+            self.assertIs(client._web_http, web_before, "the page layers' connection is untouched")
+
+        asyncio.run(run())
