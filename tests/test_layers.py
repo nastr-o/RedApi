@@ -298,3 +298,54 @@ class IdentityResetTest(unittest.TestCase):
             self.assertIs(client._web_http, web_before, "the page layers' connection is untouched")
 
         asyncio.run(run())
+
+
+class CacheTest(unittest.TestCase):
+    def test_bounded(self):
+        from cache import TTLCache
+
+        c = TTLCache(max_age=3600, max_entries=3)
+        for i in range(5):
+            c.set(f"k{i}", i)
+        self.assertEqual(len(c), 3)
+        self.assertIsNone(c.get_stale("k0", 3600), "oldest dropped first")
+        self.assertEqual(c.get_stale("k4", 3600), 4)
+        stamp, value = c._store["k2"]
+        c._store["k2"] = (stamp - 4000, value)
+        c.prune()
+        self.assertIsNone(c.get_stale("k2", 99999), "past max_age dropped")
+
+
+class WebSearchWindow(unittest.TestCase):
+    def test_new_sorted_search_keeps_the_window_and_stops_early(self):
+        import time as _t
+
+        config.REDDIT_SESSION_COOKIE, saved = "cookie", config.REDDIT_SESSION_COOKIE
+        try:
+            client = reddit_client.RedditClient()
+            now = _t.time()
+            ages = {f"p{i}": now - i * 10 * 86400 for i in range(10)}  # every 10 days: p0..p3 inside a month
+            loaded = []
+
+            async def fake_web_get(url, params=None):
+                return "page"
+
+            async def fake_posts(ids):
+                loaded.extend(ids)
+                return [{"id": i, "name": f"t3_{i}", "title": "t", "subreddit": "s", "created_utc": ages[i]} for i in ids]
+
+            client._web_get = fake_web_get
+            client._web_posts = fake_posts
+            import reddit_web
+
+            saved_hits, saved_cursor = reddit_web.search_hits, reddit_web.search_cursor
+            reddit_web.search_hits = lambda page: [{"id": i, "nsfw": False} for i in ages]
+            reddit_web.search_cursor = lambda page: None
+            try:
+                data = asyncio.run(client._web_search("/search.json", {"q": "x", "sort": "new", "t": "month", "limit": 25}))
+            finally:
+                reddit_web.search_hits, reddit_web.search_cursor = saved_hits, saved_cursor
+            self.assertEqual([c["data"]["id"] for c in data["data"]["children"]], ["p0", "p1", "p2", "p3"])
+            self.assertEqual(len(loaded), 2 * config.WEB_CONCURRENCY, "stopped after the batch that reached older posts")
+        finally:
+            config.REDDIT_SESSION_COOKIE = saved

@@ -96,6 +96,15 @@ class _Token:
         return time.monotonic() < (self.expires_at - config.TOKEN_SAFETY_MARGIN)
 
 
+_WINDOWS = {"hour": 3600, "day": 86400, "week": 7 * 86400, "month": 31 * 86400, "year": 366 * 86400}
+
+
+def _window_start(t: Any) -> Optional[float]:
+    """The oldest created_utc a search's time window `t` allows (a little generous), or None for all time."""
+    seconds = _WINDOWS.get(str(t or "").lower())
+    return time.time() - seconds if seconds else None
+
+
 def _is_comments_path(path: str) -> bool:
     """Reddit refuses anonymous comments reads on their own while listings and search work, so a refused comments read
     says nothing about this instance being blocked."""
@@ -439,7 +448,7 @@ class RedditClient:
         if kind in ("listing", "search") and statuses and all(code == 403 for code in statuses):
             self._refused_in_a_row += 1
             self._self_heal()
-        stale = self._cache.get_stale(cache_key, config.CACHE_STALE_MAX_SECONDS)
+        stale = self._cache.get_stale(cache_key, config.CACHE_STALE_BY_KIND.get(kind, config.CACHE_STALE_MAX_SECONDS))
         if stale is not None:
             self._served["stale-cache"] = self._served.get("stale-cache", 0) + 1
             return stale[0], "stale-cache"
@@ -804,7 +813,19 @@ class RedditClient:
             cursor = reddit_web.search_cursor(page)
             if len(hits) >= limit or not cursor or not fresh:
                 break
-        found = await self._web_posts([h["id"] for h in hits[:limit]])
+        ids = [h["id"] for h in hits[:limit]]
+        cutoff = _window_start(params.get("t"))
+        if cutoff is None:
+            return reddit_web.listing(await self._web_posts(ids), None)
+        # Reddit's search ignores the time window when sorting by new: keep only posts inside it, as old.reddit does.
+        # Sorted by new, results are newest first, so stop loading post pages once a batch reaches older posts.
+        found: list[dict] = []
+        newest_first = str(params.get("sort") or "") == "new"
+        for i in range(0, len(ids), config.WEB_CONCURRENCY if newest_first else len(ids) or 1):
+            batch = await self._web_posts(ids[i:i + (config.WEB_CONCURRENCY if newest_first else len(ids))])
+            found.extend(p for p in batch if (p.get("created_utc") or 0) >= cutoff)
+            if newest_first and any((p.get("created_utc") or 0) < cutoff for p in batch):
+                break
         return reddit_web.listing(found, None)
 
     # ------------------------------------------------------- JSON API chain

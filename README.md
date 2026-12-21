@@ -144,10 +144,16 @@ stops every read:
 | --- | --- | --- |
 | `official` | DemandLark's official-API Worker (`OFFICIAL_API_URL`, same `x-api-key`) | everything it allows; off until Reddit grants access |
 | `graphql` | the Android app's GraphQL API with an anonymous token, no account (`gql_reader.py`, `reddit_gql.py`) | listings, search, threads, posts by id, community about |
+| `old` | old.reddit.com pages, signed in with the same session (`reddit_old.py`): stable markup, different from the new site's | listings (listing page for flags + the subreddit search for text), search (up to 100 results a page, with text), threads (~200 comments), posts by id (thread pages) |
 | `web` | Reddit's web pages, signed in as the throwaway account (main cookie, then the spare) | listings, search, threads, posts by id |
 | `json` | the JSON API tiers (oauth / www / old) | community about and rules, users, anything else; post reads only without a cookie |
 
-- **Order**: `REDAPI_LAYERS` (default `web,json`; e.g. `graphql,web,json`) for post reads. About and rules always go to
+- **Order**: `REDAPI_LAYERS` (default `old,web,json`) for post reads, `REDAPI_LAYERS_<KIND>` (LISTING, SEARCH, THREAD,
+  BY_ID) per kind. Measured from Render (2026-12-21), a first-scan-shaped burst (6 listings + 3 searches of 100): web
+  only 62.6 s, 675 posts, ~267 window units; old first 26.6 s, 754 posts (search honours the time window and returns
+  up to 100), ~40 units. GraphQL is refused from Render's address (every TLS profile, HTTP version and token tried).
+- **Windows**: old.reddit ~100 units per 10 minutes, the new site ~550; a page load costs ~2. Below 30 units left,
+  old.reddit serves searches only (one search there replaces ~30 page loads on the new site). About and rules always go to
   `json` first (exact 403/404 answers for private and banned communities), with `graphql` standing in for about.
 - **Skipping a failing layer**: 3 failed reads in a row (per layer and kind of read) skip that layer for 15 minutes,
   then one read tries it again (`REDAPI_BREAKER_THRESHOLD`, `REDAPI_BREAKER_COOLDOWN`). When nothing else answers, the
@@ -158,7 +164,9 @@ stops every read:
 - **Budgets**: each layer follows Reddit's `x-ratelimit-*` headers, spaces reads out in the last 10% of the window and
   stops at a floor (GraphQL 10 requests, web 15 page loads) so the next layer reads instead. No extra tokens or
   accounts to get around a limit.
-- **Last resort**: the last good answer for the same request (up to 10 minutes old), then an error naming each layer's
+- **Connections**: the page layers (web, old) have their own connection; a JSON-tier identity reset no longer closes a
+  connection other reads are using (it did, and broke parallel reads).
+- **Last resort**: the last good answer for the same request (10 minutes; threads and posts by id an hour), then an error naming each layer's
   failure. An outdated GraphQL query id is reported as `hash-outdated` (update `HASHES` in `reddit_gql.py`).
 - **Which layer answered**: every response has `x-redapi-source` (`graphql`, `web`, `web-spare`, `json`, `official`,
   `+cache`, `stale-cache`). `/health?deep=1` adds `layerChecks` (each layer tried on its own; GraphQL always, even when

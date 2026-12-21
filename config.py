@@ -268,6 +268,9 @@ WEB_CONCURRENCY = 4  # post pages loaded at once (search results, /by_id)
 
 CACHE_TTL_SECONDS = 10  # short-lived cache to absorb bursts of identical calls
 CACHE_STALE_MAX_SECONDS = 600  # serve-stale-on-total-failure window
+# Threads and single posts may be served older when every layer fails: the app's thread view would rather show an
+# hour-old copy than an error. Listings and search stay at CACHE_STALE_MAX_SECONDS (the scanner wants fresh posts).
+CACHE_STALE_BY_KIND = {"thread": 3600, "by_id": 3600}
 
 
 def android_app_headers() -> dict:
