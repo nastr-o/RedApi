@@ -328,3 +328,15 @@ GQL_TLS_IMPERSONATE = _tls_profiles(["safari184", "safari180", "safari260", "saf
 # Web layer: page loads kept in reserve in the account's window (x-ratelimit-remaining); below it the next layer reads
 # instead, so a busy scan doesn't run the account into Reddit's limit.
 WEB_BUDGET_FLOOR = 15
+
+# Old layer (reddit_old.py): old.reddit.com pages, signed in with the web layer's session and window.
+OLD_THREAD_COMMENTS = 200  # comments asked for on a thread page
+OLD_MAX_SEARCH_PAGES = 2  # search result pages per read (up to 100 results each)
+OLD_MAX_TEXT_FILLS = 10  # thread pages loaded per listing read for self posts the subreddit search didn't have
+
+# Per kind of read, an order that overrides REDAPI_LAYERS, e.g. REDAPI_LAYERS_THREAD=web,old,graphql.
+LAYERS_BY_KIND = {
+    kind: [n.strip() for n in os.environ[f"REDAPI_LAYERS_{kind.upper()}"].split(",") if n.strip()]
+    for kind in ("listing", "search", "thread", "by_id")
+    if os.environ.get(f"REDAPI_LAYERS_{kind.upper()}", "").strip()
+}

@@ -6,6 +6,7 @@ RedApi reads Reddit through several independent layers (config.LAYERS, set by RE
 - official: DemandLark's official-API Worker (workers/reddit), a RedApi-compatible proxy; off until Reddit grants access
 - graphql:  Reddit's app GraphQL API with an anonymous token (gql_reader.py); no account
 - web:      Reddit's web pages signed in as the throwaway account (reddit_web.py), main cookie, then the spare
+- old:      old.reddit.com pages signed in with the same session (reddit_old.py): stable markup, different from web's
 - json:     the JSON API tiers (oauth / www / old); serves community about/rules and anything else
 
 Each layer fails for its own reasons (GraphQL closed again, the account banned or the page markup changed, the
@@ -59,11 +60,11 @@ def layer_order(kind: str, layers: list[str], has_cookie: bool) -> list[str]:
             out.append("graphql")
         return out
     for name in layers:
-        if name == "web" and not has_cookie:
+        if name in ("web", "old") and not has_cookie:
             continue
         if name == "json" and has_cookie:
             continue
-        if name in ("official", "graphql", "web", "json") and name not in out:
+        if name in ("official", "graphql", "web", "old", "json") and name not in out:
             out.append(name)
     return out
 

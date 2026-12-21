@@ -51,6 +51,7 @@ from curl_cffi.requests.exceptions import RequestException
 import config
 import layers
 import reddit_gql
+import reddit_old
 import reddit_web
 from cache import TTLCache
 from gql_reader import GraphQLError, GraphQLReader
@@ -169,6 +170,7 @@ class RedditClient:
             "webRateRemaining": self._web_remaining,
             "uptimeSeconds": int(time.monotonic() - self._started),
             "layers": config.LAYERS,
+            "layersByKind": config.LAYERS_BY_KIND,
             "breakers": {f"{layer}:{kind}": b.state() for (layer, kind), b in sorted(self._breakers.items())},
             "budgets": {"graphql": self._gql.budget.state(), "web": self._web_budget.state()},
             "served": dict(self._served),
@@ -327,7 +329,7 @@ class RedditClient:
         return self._breakers[key]
 
     def _source_name(self, layer: str) -> str:
-        return "web-spare" if layer == "web" and self._on_spare else layer
+        return f"{layer}-spare" if layer in ("web", "old") and self._on_spare else layer
 
     async def get_with_source(self, path: str, params: Optional[dict] = None) -> tuple[Any, str]:
         """(data, source): the read through the layers for its kind (layers.layer_order), in order.
@@ -350,7 +352,7 @@ class RedditClient:
             return data, f"{source}+cache"
 
         kind = layers.classify(path)
-        order = layers.layer_order(kind, config.LAYERS, bool(config.REDDIT_SESSION_COOKIE))
+        order = layers.layer_order(kind, config.LAYERS_BY_KIND.get(kind, config.LAYERS), bool(config.REDDIT_SESSION_COOKIE))
         trail: list[str] = []
         soft: Optional[tuple[str, Any, Optional[RedditAPIError]]] = None  # first empty/404 answer: (layer, data, error)
         soft_layers: list[str] = []
@@ -456,36 +458,103 @@ class RedditClient:
 
     # ------------------------------------------------------------ old.reddit.com pages
 
-    def _old_url(self, kind: str, path: str, params: dict) -> tuple[str, dict]:
-        """The old.reddit.com page for a read (signed in with the same session as the web layer)."""
-        base = "https://old.reddit.com"
-        if kind == "listing":
-            sub, sort = reddit_gql.parse_listing_path(path)
-            q = {k: params[k] for k in ("limit", "after", "t") if params.get(k)}
-            return f"{base}/r/{sub}/{sort}/", q
-        if kind == "search":
-            q = {k: params[k] for k in ("q", "sort", "t", "limit", "after") if params.get(k)}
-            if path.startswith("/r/") and str(params.get("restrict_sr", "")).lower() in ("1", "true", "on"):
-                q["restrict_sr"] = "on"
-                return f"{base}/r/{path.split('/')[2]}/search", q
-            return f"{base}/search", q
-        if kind == "thread":
-            thread = reddit_gql.parse_thread_path(path)
-            q = {"sort": params["sort"]} if params.get("sort") else {}
-            q["limit"] = params.get("limit") or 500
-            return f"{base}/comments/{thread['post_id']}/", q
-        if kind == "by_id":
-            return f"{base}{path.removesuffix('.json')}/", {}
-        raise RedditAPIError(f"old: no page for {kind} reads", status_code=501)
-
     async def _old_read(self, kind: str, path: str, params: dict, raw: Optional[list]) -> Any:
+        """A read from old.reddit.com pages, signed in with the web layer's session (same account, same page-load
+        window), parsed by reddit_old. Its markup is old and stable and different from the new site's."""
         if not config.REDDIT_SESSION_COOKIE:
             raise RedditAPIError("old: no session cookie configured", status_code=503)
-        url, query = self._old_url(kind, path, params)
-        page = await self._web_get(url, query)
-        if raw is not None:
-            raw.append({"url": url, "query": query, "length": len(page), "html": page[:600_000]})
-        raise RedditAPIError("old: page reader not built yet (capture only)", status_code=501)
+
+        async def page(url: str, query: dict) -> str:
+            text = await self._web_get(url, query)
+            if raw is not None:
+                raw.append({"url": url, "query": query, "length": len(text), "html": text[:600_000]})
+            return text
+
+        if kind == "listing":
+            sub, sort = reddit_gql.parse_listing_path(path)
+            return await self._old_listing(sub, sort, params, page)
+        if kind == "search":
+            return await self._old_search(path, params, page)
+        if kind == "thread":
+            thread = reddit_gql.parse_thread_path(path)
+            if thread["comment_id"]:
+                raise RedditAPIError("old: focused comment threads are read by the other layers", status_code=501)
+            text = await page(*reddit_old.thread_url(thread["post_id"], params, config.OLD_THREAD_COMMENTS))
+            data = reddit_old.thread(text, thread["post_id"])
+            if data is None:
+                raise RedditAPIError(f"old: post {thread['post_id']} not found", status_code=404)
+            if str(params.get("raw_json", "")) != "1":
+                reddit_gql.escape_bodies(data[1])
+            return data
+        if kind == "by_id":
+            names = [n for n in path[len("/by_id/"):].removesuffix(".json").split(",") if n.startswith("t3_")]
+            found = await self._old_posts([n[3:] for n in names[: config.WEB_MAX_BY_ID]], page)
+            return reddit_old.listing([found[n[3:]] for n in names if n[3:] in found], None)
+        raise RedditAPIError(f"old: no page for {kind} reads", status_code=501)
+
+    async def _old_posts(self, post_ids: list[str], page) -> dict[str, dict]:
+        """Posts (with text and flags) from their thread pages with one comment each, WEB_CONCURRENCY at a time;
+        missing posts are left out."""
+        gate = asyncio.Semaphore(config.WEB_CONCURRENCY)
+
+        async def one(post_id: str) -> Optional[dict]:
+            async with gate:
+                try:
+                    text = await page(*reddit_old.thread_url(post_id, {}, 1))
+                except RedditAPIError as exc:
+                    if exc.status_code == 404:
+                        return None
+                    raise
+            return next((p for p in reddit_old.posts(text) if p["id"] == post_id), None)
+
+        results = await asyncio.gather(*(one(i) for i in post_ids))
+        return {p["id"]: p for p in results if p}
+
+    async def _old_listing(self, sub: str, sort: str, params: dict, page) -> Any:
+        """The listing page (which posts, in order, with locked/pinned flags) plus the subreddit search that returns
+        the same posts with their text. A self post the search didn't have (its index lags a little) is read from its
+        thread page, up to OLD_MAX_TEXT_FILLS; any left over keep an empty text."""
+        listing_text = await page(*reddit_old.listing_url(sub, sort, params))
+        found = reddit_old.posts(listing_text)
+        texts: dict[str, dict] = {}
+        search = reddit_old.listing_text_url(sub, sort, params)
+        if found and search is not None:
+            try:
+                texts = {p["id"]: p for p in reddit_old.search_posts(await page(*search))}
+            except RedditAPIError as exc:
+                if exc.status_code == 429:
+                    raise
+        missing = [p["id"] for p in found if p.get("is_self") and p["id"] not in texts][: config.OLD_MAX_TEXT_FILLS]
+        if missing:
+            filled = await self._old_posts(missing, page)
+            texts.update(filled)
+        for p in found:
+            other = texts.get(p["id"])
+            if other and not p.get("selftext"):
+                p["selftext"] = other.get("selftext") or ""
+        limit = max(1, min(int(params.get("limit") or 25), 100))
+        found = found[:limit]
+        after = reddit_old.next_after(listing_text) if len(found) >= limit else None
+        return reddit_old.listing(found, after or (found[-1]["name"] if len(found) >= limit else None))
+
+    async def _old_search(self, path: str, params: dict, page) -> Any:
+        """Search result pages (up to 100 results each, with text), up to OLD_MAX_SEARCH_PAGES, until `limit`."""
+        scoped = path.startswith("/r/") and str(params.get("restrict_sr", "")).lower() in ("1", "true", "on")
+        subreddit = path.split("/")[2] if scoped else None
+        limit = max(1, min(int(params.get("limit") or 25), 100))
+        collected: list[dict] = []
+        seen: set[str] = set()
+        after = params.get("after")
+        for _ in range(config.OLD_MAX_SEARCH_PAGES):
+            text = await page(*reddit_old.search_url(params, subreddit, after, limit - len(collected)))
+            fresh = [p for p in reddit_old.search_posts(text) if p["name"] not in seen]
+            for p in fresh:
+                seen.add(p["name"])
+            collected.extend(fresh)
+            after = reddit_old.next_after(text)
+            if len(collected) >= limit or not after or not fresh:
+                break
+        return reddit_old.listing(collected[:limit], None)
 
     async def _graphql_read(self, kind: str, path: str, params: dict, raw: Optional[list]) -> Any:
         if kind == "listing":

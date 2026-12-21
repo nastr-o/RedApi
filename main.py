@@ -76,6 +76,7 @@ async def _fetch(path: str, params: Optional[dict] = None):
 _DEEP_CHECKS = {
     "graphql": ("listing", "/r/announcements/new.json", {"limit": 1}),
     "web": ("listing", "/r/announcements/new.json", {"limit": 1}),
+    "old": ("listing", "/r/announcements/new.json", {"limit": 1}),
     "json": ("about", "/r/announcements/about.json", {}),
     "official": ("listing", "/r/announcements/new.json", {"limit": 1}),
 }
@@ -86,7 +87,7 @@ async def _layer_checks() -> dict:
     so it can be watched before it serves reads; web only with a cookie, official only with its URL."""
     names = ["graphql", "json"]
     if config.REDDIT_SESSION_COOKIE:
-        names.insert(1, "web")
+        names[1:1] = ["web", "old"]
     if config.OFFICIAL_API_URL:
         names.insert(0, "official")
     results = await asyncio.gather(*(reddit_client.probe(n, *_DEEP_CHECKS[n]) for n in names))
@@ -107,7 +108,7 @@ async def health(deep: bool = False):
     except RedditAPIError as exc:
         readable, detail, source = False, str(exc)[:300], None
     checks = await _layer_checks()
-    primary = next((n for n in config.LAYERS if n in checks), None)
+    primary = next((n for n in config.LAYERS_BY_KIND.get("listing", config.LAYERS) if n in checks), None)
     return {
         "status": "ok",
         "redditReadable": readable,

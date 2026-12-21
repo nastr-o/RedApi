@@ -56,6 +56,8 @@ class Classify(unittest.TestCase):
         self.assertEqual(layers.layer_order("other", both, has_cookie=True), ["json"])
         self.assertEqual(layers.layer_order("thread", ["official", "graphql", "web"], has_cookie=True),
                          ["official", "graphql", "web"])
+        self.assertEqual(layers.layer_order("listing", ["old", "web", "json"], has_cookie=True), ["old", "web"])
+        self.assertEqual(layers.layer_order("listing", ["old", "web", "json"], has_cookie=False), ["json"])
 
 
 class BreakerTest(unittest.TestCase):
