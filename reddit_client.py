@@ -450,7 +450,42 @@ class RedditClient:
             return await self._get_chain(path, params, counts=kind in ("listing", "search", "about"))
         if layer == "official":
             return await self._official_get(path, params)
+        if layer == "old":
+            return await self._old_read(kind, path, params, raw)
         raise RedditAPIError(f"unknown layer {layer}", status_code=500)
+
+    # ------------------------------------------------------------ old.reddit.com pages
+
+    def _old_url(self, kind: str, path: str, params: dict) -> tuple[str, dict]:
+        """The old.reddit.com page for a read (signed in with the same session as the web layer)."""
+        base = "https://old.reddit.com"
+        if kind == "listing":
+            sub, sort = reddit_gql.parse_listing_path(path)
+            q = {k: params[k] for k in ("limit", "after", "t") if params.get(k)}
+            return f"{base}/r/{sub}/{sort}/", q
+        if kind == "search":
+            q = {k: params[k] for k in ("q", "sort", "t", "limit", "after") if params.get(k)}
+            if path.startswith("/r/") and str(params.get("restrict_sr", "")).lower() in ("1", "true", "on"):
+                q["restrict_sr"] = "on"
+                return f"{base}/r/{path.split('/')[2]}/search", q
+            return f"{base}/search", q
+        if kind == "thread":
+            thread = reddit_gql.parse_thread_path(path)
+            q = {"sort": params["sort"]} if params.get("sort") else {}
+            q["limit"] = params.get("limit") or 500
+            return f"{base}/comments/{thread['post_id']}/", q
+        if kind == "by_id":
+            return f"{base}{path.removesuffix('.json')}/", {}
+        raise RedditAPIError(f"old: no page for {kind} reads", status_code=501)
+
+    async def _old_read(self, kind: str, path: str, params: dict, raw: Optional[list]) -> Any:
+        if not config.REDDIT_SESSION_COOKIE:
+            raise RedditAPIError("old: no session cookie configured", status_code=503)
+        url, query = self._old_url(kind, path, params)
+        page = await self._web_get(url, query)
+        if raw is not None:
+            raw.append({"url": url, "query": query, "length": len(page), "html": page[:600_000]})
+        raise RedditAPIError("old: page reader not built yet (capture only)", status_code=501)
 
     async def _graphql_read(self, kind: str, path: str, params: dict, raw: Optional[list]) -> Any:
         if kind == "listing":

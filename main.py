@@ -142,8 +142,8 @@ async def probe(request: Request):
     GraphQL experiments: &tls=<curl_cffi profile> &http2=1 &token=loid|web|session run the read on a throwaway reader."""
     q = dict(request.query_params)
     layer, what = q.get("layer", ""), q.get("what", "")
-    if layer not in ("graphql", "web", "json", "official") or what not in _PROBE_PATHS:
-        raise HTTPException(400, "layer: graphql|web|json|official; what: listing|search|thread|by_id|about")
+    if layer not in ("graphql", "web", "old", "json", "official") or what not in _PROBE_PATHS:
+        raise HTTPException(400, "layer: graphql|web|old|json|official; what: listing|search|thread|by_id|about")
     try:
         path, params = _PROBE_PATHS[what](q)
     except KeyError as exc:
