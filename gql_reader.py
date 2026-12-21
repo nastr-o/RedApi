@@ -43,7 +43,11 @@ def _snippet(resp: Any) -> str:
 
 
 class GraphQLReader:
-    def __init__(self) -> None:
+    def __init__(self, profile: Optional[str] = None, http2: bool = False, token_flow: str = "loid") -> None:
+        """`profile`, `http2`, `token_flow` ("loid" or "web") are for /probe experiments; the layer uses the defaults."""
+        self._fixed_profile = profile
+        self._http_version = None if http2 else "v1"
+        self.token_flow = token_flow
         self.budget = Budget(floor=config.GQL_BUDGET_FLOOR)
         self._lock = asyncio.Lock()
         self._token: Optional[str] = None
@@ -54,7 +58,7 @@ class GraphQLReader:
         self._new_identity()
 
     def _new_identity(self) -> None:
-        self.profile = random.choice(config.GQL_TLS_IMPERSONATE)
+        self.profile = self._fixed_profile or random.choice(config.GQL_TLS_IMPERSONATE)
         self._http = cffi.AsyncSession(impersonate=self.profile, timeout=config.REQUEST_TIMEOUT, allow_redirects=False)
         self._headers = config.android_app_headers()
         self._headers["X-Dev-Ad-Id"] = str(uuid.uuid4())
@@ -79,9 +83,37 @@ class GraphQLReader:
 
     # ------------------------------------------------------------ token
 
+    async def _web_token(self) -> str:
+        """The website's logged-out token: solve the home page's small JS check, take the token_v2 cookie (no account)."""
+        ua = random.choice(config.DESKTOP_USER_AGENTS)
+        r1 = await self._http.get("https://www.reddit.com/", headers={"Accept": "text/html", "User-Agent": ua})
+        solution = re.search(r'e=>e\+e\)\("([^"]+)"', r1.text or "")
+        jsc = re.search(r'name="jsc_token" value="([^"]+)"', r1.text or "")
+        if not (solution and jsc):
+            tok = r1.cookies.get("token_v2") or self._http.cookies.get("token_v2")
+            if tok:
+                return tok
+            raise GraphQLError(f"graphql: web token: no challenge ({r1.status_code} {_snippet(r1)})", "refused", 403)
+        r2 = await self._http.get(
+            "https://www.reddit.com/",
+            params={"solution": solution.group(1) * 2, "js_challenge": "1", "jsc_token": jsc.group(1), "jsc_orig_r": ""},
+            headers={"Accept": "text/html", "Referer": "https://www.reddit.com/", "User-Agent": ua},
+        )
+        tok = r2.cookies.get("token_v2") or self._http.cookies.get("token_v2")
+        if not tok:
+            raise GraphQLError(f"graphql: web token: no token_v2 ({r2.status_code})", "refused", 403)
+        return tok
+
     async def _get_token(self) -> str:
         async with self._lock:
             if self._token and time.monotonic() < self._token_expires:
+                return self._token
+            if self.token_flow == "web":
+                try:
+                    self._token = await self._web_token()
+                except RequestException as exc:
+                    raise GraphQLError(f"graphql: web token transport {type(exc).__name__}", "transport") from None
+                self._token_expires = time.monotonic() + 3000
                 return self._token
             last = ""
             for client_id in config.ANDROID_CLIENT_IDS:
@@ -138,7 +170,8 @@ class GraphQLReader:
                 "Accept": "application/json",
             }
             try:
-                resp = await self._http.post(g.GQL_URL, headers=headers, data=body, http_version="v1")
+                kw = {"http_version": self._http_version} if self._http_version else {}
+                resp = await self._http.post(g.GQL_URL, headers=headers, data=body, **kw)
             except RequestException as exc:
                 last = GraphQLError(f"graphql {operation}: transport {type(exc).__name__}", "transport")
                 await asyncio.sleep(config.BACKOFF_BASE_SECONDS)

@@ -486,13 +486,32 @@ class RedditClient:
         detail = " ".join((resp.text or "")[:120].split())
         raise RedditAPIError(f"official: {resp.status_code} {detail}".strip(), status_code=resp.status_code)
 
-    async def probe(self, layer: str, kind: str, path: str, params: dict, raw: bool = False) -> dict:
-        """One read through one layer, no cache, no breaker, no fallback: what /probe and /health?deep=1 report."""
+    async def probe(self, layer: str, kind: str, path: str, params: dict, raw: bool = False,
+                    variant: Optional[dict] = None) -> dict:
+        """One read through one layer, no cache, no breaker, no fallback: what /probe and /health?deep=1 report.
+        `variant` (GraphQL only: tls profile, http2, token flow) runs the read on a throwaway reader with those
+        settings, to find out what Reddit accepts from this instance."""
         captured: Optional[list] = [] if raw else None
         started = time.monotonic()
         out: dict[str, Any] = {"layer": layer, "kind": kind, "path": path}
+        reader = None
+        if layer == "graphql" and variant:
+            try:
+                reader = GraphQLReader(profile=variant.get("tls") or None, http2=bool(variant.get("http2")),
+                                       token_flow=variant.get("token") or "loid")
+            except Exception as exc:  # an unknown TLS profile
+                return {**out, "ok": False, "verdict": "error", "error": f"variant: {type(exc).__name__}: {exc}"[:200]}
+            out["variant"] = {"tls": reader.profile, "http2": bool(variant.get("http2")), "token": reader.token_flow}
         try:
-            data = await self._read_layer(layer, kind, path, dict(params), captured)
+            if reader is not None:
+                saved, self._gql = self._gql, reader
+                try:
+                    data = await self._read_layer(layer, kind, path, dict(params), captured)
+                finally:
+                    self._gql = saved
+                    await reader.aclose()
+            else:
+                data = await self._read_layer(layer, kind, path, dict(params), captured)
             verdict, reason = layers.check(kind, data)
             out.update(ok=verdict == "ok", verdict=verdict, reason=reason or None, data=data)
         except RedditAPIError as exc:
