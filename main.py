@@ -14,6 +14,7 @@ Then e.g.:
     curl "http://localhost:8080/search?q=rust&subreddit=programming"
 """
 
+import asyncio
 import hmac
 import os
 from contextlib import asynccontextmanager
@@ -22,6 +23,7 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+import config
 from reddit_client import RedditAPIError, reddit_client
 
 
@@ -61,23 +63,91 @@ async def require_key(request: Request, call_next):
 
 
 async def _fetch(path: str, params: Optional[dict] = None):
+    """A read through the layers; the answer says which layer served it (`x-redapi-source`: graphql, web, web-spare,
+    json, official, with "+cache" for a cache hit, or stale-cache)."""
     try:
-        return await reddit_client.get(path, params)
+        data, source = await reddit_client.get_with_source(path, params)
     except RedditAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    return JSONResponse(content=data, headers={"x-redapi-source": source})
+
+
+# What each layer is checked with in /health?deep=1: one small read of a community that always exists.
+_DEEP_CHECKS = {
+    "graphql": ("listing", "/r/announcements/new.json", {"limit": 1}),
+    "web": ("listing", "/r/announcements/new.json", {"limit": 1}),
+    "json": ("about", "/r/announcements/about.json", {}),
+    "official": ("listing", "/r/announcements/new.json", {"limit": 1}),
+}
+
+
+async def _layer_checks() -> dict:
+    """Each layer tried on its own (no cache, no fallback). GraphQL is always checked, listed in REDAPI_LAYERS or not,
+    so it can be watched before it serves reads; web only with a cookie, official only with its URL."""
+    names = ["graphql", "json"]
+    if config.REDDIT_SESSION_COOKIE:
+        names.insert(1, "web")
+    if config.OFFICIAL_API_URL:
+        names.insert(0, "official")
+    results = await asyncio.gather(*(reddit_client.probe(n, *_DEEP_CHECKS[n]) for n in names))
+    out = {}
+    for name, r in zip(names, results):
+        out[name] = {"ok": r["ok"], "ms": r["ms"], **({"detail": r.get("error") or r.get("reason")} if not r["ok"] else {})}
+    return out
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health(deep: bool = False):
     if not deep:
         return {"status": "ok - checked by @exilonium"}
-    # deep=1: is Reddit readable from this instance right now? One small listing read (cached 10 s).
+    # deep=1: is Reddit readable from this instance right now, through the layers in use; and each layer on its own.
     try:
-        await reddit_client.get("/r/announcements/new", {"limit": 1})
+        _, source = await reddit_client.get_with_source("/r/announcements/new", {"limit": 1})
         readable, detail = True, None
     except RedditAPIError as exc:
-        readable, detail = False, str(exc)[:300]
-    return {"status": "ok", "redditReadable": readable, "detail": detail, **reddit_client.status()}
+        readable, detail, source = False, str(exc)[:300], None
+    checks = await _layer_checks()
+    primary = next((n for n in config.LAYERS if n in checks), None)
+    return {
+        "status": "ok",
+        "redditReadable": readable,
+        "detail": detail,
+        "servedBy": source,
+        # Readable, but not through the first layer in REDAPI_LAYERS: a fallback is carrying the reads.
+        "onFallback": bool(readable and primary and not checks[primary]["ok"]),
+        "layerChecks": checks,
+        **reddit_client.status(),
+    }
+
+
+_PROBE_PATHS = {
+    "listing": lambda q: (f"/r/{q['sub']}/{q.get('sort') or 'new'}.json",
+                          {k: q[k] for k in ("limit", "after", "t") if q.get(k)}),
+    "search": lambda q: (f"/r/{q['sub']}/search.json" if q.get("sub") else "/search.json",
+                         {**{k: q[k] for k in ("q", "sort", "t", "limit") if q.get(k)},
+                          **({"restrict_sr": "1"} if q.get("sub") else {})}),
+    "thread": lambda q: (f"/comments/{q['id']}.json", {k: q[k] for k in ("sort", "limit", "depth") if q.get(k)}),
+    "by_id": lambda q: (f"/by_id/{q['ids']}.json", {}),
+    "about": lambda q: (f"/r/{q['sub']}/about.json", {}),
+}
+
+
+@app.get("/probe")
+async def probe(request: Request):
+    """One read through ONE layer, no cache and no fallback, for checking a layer from this instance (key required):
+    /probe?layer=graphql&what=listing&sub=SaaS&sort=new&limit=25[&after=t3_x]
+    /probe?layer=web&what=search&q=crm&sort=new&t=month&limit=25[&sub=SaaS]
+    /probe?layer=graphql&what=thread&id=abc123   /probe?layer=graphql&what=by_id&ids=t3_a,t3_b
+    /probe?layer=graphql&what=about&sub=SaaS     add &raw=1 for GraphQL's own answers (to save as test fixtures)."""
+    q = dict(request.query_params)
+    layer, what = q.get("layer", ""), q.get("what", "")
+    if layer not in ("graphql", "web", "json", "official") or what not in _PROBE_PATHS:
+        raise HTTPException(400, "layer: graphql|web|json|official; what: listing|search|thread|by_id|about")
+    try:
+        path, params = _PROBE_PATHS[what](q)
+    except KeyError as exc:
+        raise HTTPException(400, f"missing parameter {exc}")
+    return await reddit_client.probe(layer, what, path, params, raw=q.get("raw") in ("1", "true"))
 
 
 @app.get("/r/{subreddit}/{sort}")

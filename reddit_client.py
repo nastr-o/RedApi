@@ -49,9 +49,11 @@ from curl_cffi import requests as cffi
 from curl_cffi.requests.exceptions import RequestException
 
 import config
+import layers
 import reddit_gql
 import reddit_web
 from cache import TTLCache
+from gql_reader import GraphQLError, GraphQLReader
 
 
 def comments_transport_path(path: str) -> str:
@@ -71,21 +73,6 @@ def comments_transport_path(path: str) -> str:
     if not post_id or post_id == ".json":
         return path
     return f"{path[:separator]}%2F{path[separator + 1:]}"
-
-
-class _GraphQLFailed(Exception):
-    """GraphQL gave no comment forest; the message says why (status and a short snippet, or the error codes)."""
-
-
-def _escape_bodies(listing: Any) -> None:
-    """Escape comment bodies the way the JSON API does without raw_json=1 (&amp; &lt; &gt;)."""
-    for child in ((listing or {}).get("data") or {}).get("children") or []:
-        data = child.get("data") or {}
-        if child.get("kind") == "t1":
-            body = data.get("body") or ""
-            data["body"] = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            if isinstance(data.get("replies"), dict):
-                _escape_bodies(data["replies"])
 
 
 class RedditAPIError(Exception):
@@ -125,6 +112,10 @@ class RedditClient:
         self._exit_scheduled = False
         self._web_remaining: Optional[str] = None  # x-ratelimit-remaining of the last web page load
         self._on_spare = False  # survives identity resets: the main session stays logged out
+        self._gql = GraphQLReader()
+        self._web_budget = layers.Budget(floor=config.WEB_BUDGET_FLOOR)
+        self._breakers: dict[tuple[str, str], layers.Breaker] = {}
+        self._served: dict[str, int] = {}  # reads served per layer since start (x-redapi-source values)
         self._new_identity()
 
     def _new_identity(self) -> None:
@@ -164,6 +155,7 @@ class RedditClient:
 
     async def aclose(self) -> None:
         await self._http.close()
+        await self._gql.aclose()
 
     def status(self) -> dict:
         """What /health?deep=1 reports: no secrets, only whether reads are being refused."""
@@ -176,6 +168,10 @@ class RedditClient:
             "spareConfigured": bool(config.REDDIT_SESSION_COOKIE_SPARE),
             "webRateRemaining": self._web_remaining,
             "uptimeSeconds": int(time.monotonic() - self._started),
+            "layers": config.LAYERS,
+            "breakers": {f"{layer}:{kind}": b.state() for (layer, kind), b in sorted(self._breakers.items())},
+            "budgets": {"graphql": self._gql.budget.state(), "web": self._web_budget.state()},
+            "served": dict(self._served),
         }
 
     # ---------------------------------------------------------------- token
@@ -320,33 +316,204 @@ class RedditClient:
         return await self._request_public_json(tier["base"], path, params)
 
     async def get(self, path: str, params: Optional[dict] = None) -> Any:
-        """Fetch a Reddit JSON resource by path, e.g. '/r/python/hot',
-        walking the full fallback chain. Returns parsed JSON. Comment threads go through GraphQL (_get_thread)."""
+        """Fetch a Reddit JSON resource by path, e.g. '/r/python/hot', through the reading layers. Returns parsed JSON."""
+        data, _source = await self.get_with_source(path, params)
+        return data
+
+    def _breaker(self, layer: str, kind: str) -> layers.Breaker:
+        key = (layer, kind)
+        if key not in self._breakers:
+            self._breakers[key] = layers.Breaker(config.BREAKER_THRESHOLD, config.BREAKER_COOLDOWN)
+        return self._breakers[key]
+
+    def _source_name(self, layer: str) -> str:
+        return "web-spare" if layer == "web" and self._on_spare else layer
+
+    async def get_with_source(self, path: str, params: Optional[dict] = None) -> tuple[Any, str]:
+        """(data, source): the read through the layers for its kind (layers.layer_order), in order.
+
+        - A layer whose breaker is open is skipped (tried again at the end if nothing else answered).
+        - An answer is checked (layers.check): a malformed one counts as that layer's failure and the next layer is
+          asked; an empty one or a 404 is kept and the next layer is asked too. If a later layer has the posts, the
+          layer that said empty/missing counts a failure; if every layer agrees, that answer is returned.
+        - Nothing at all: the last good answer for the same request (up to CACHE_STALE_MAX_SECONDS old), then an error
+          naming each layer's failure.
+        `source` is the layer that served it (web-spare when the spare session did), with "+cache" for a fresh cache hit
+        and "stale-cache" for the last resort."""
         params = dict(params or {})
         if not path.endswith(".json"):
             path = f"{path}.json"
-
         cache_key = f"{path}?{sorted(params.items())}"
         cached = self._cache.get_fresh(cache_key, config.CACHE_TTL_SECONDS)
         if cached is not None:
-            return cached
+            data, source = cached
+            return data, f"{source}+cache"
 
-        thread = reddit_gql.parse_thread_path(path)
-        if config.REDDIT_SESSION_COOKIE:
-            # Signed in: post data comes from Reddit's web pages (every JSON/app post route is refused, 2026-11-15).
-            web = await self._web_route(path, params, thread)
-            if web is not None:
-                self._cache.set(cache_key, web)
-                return web
-        if thread is not None:
-            return await self._get_thread(path, params, thread, cache_key)
-        return await self._get_chain(path, params, cache_key, counts=not _is_comments_path(path))
+        kind = layers.classify(path)
+        order = layers.layer_order(kind, config.LAYERS, bool(config.REDDIT_SESSION_COOKIE))
+        trail: list[str] = []
+        soft: Optional[tuple[str, Any, Optional[RedditAPIError]]] = None  # first empty/404 answer: (layer, data, error)
+        soft_layers: list[str] = []
+        statuses: list[int] = []
+        skipped: list[str] = []
+
+        async def attempt(layer: str) -> Optional[tuple[Any, str]]:
+            nonlocal soft
+            breaker = self._breaker(layer, kind)
+            try:
+                data = await self._read_layer(layer, kind, path, params)
+            except RedditAPIError as exc:
+                if exc.status_code == 404:
+                    trail.append(f"{layer}:404")
+                    soft_layers.append(layer)
+                    if soft is None:
+                        soft = (layer, None, exc)
+                    return None
+                statuses.append(exc.status_code)
+                breaker.failure(str(exc))
+                trail.append(f"{layer}:{str(exc)[:110]}")
+                return None
+            verdict, reason = layers.check(kind, data)
+            if verdict == "bad":
+                breaker.failure(f"bad answer: {reason}")
+                trail.append(f"{layer}:bad answer ({reason})")
+                statuses.append(502)
+                return None
+            if verdict == "empty":
+                trail.append(f"{layer}:empty ({reason})")
+                soft_layers.append(layer)
+                if soft is None:
+                    soft = (layer, data, None)
+                return None
+            breaker.success()
+            for other in soft_layers:  # it said empty/missing, this layer has the posts
+                self._breaker(other, kind).failure(f"said empty/missing where {layer} had an answer")
+            return data, self._source_name(layer)
+
+        for layer in order:
+            if not self._breaker(layer, kind).allow():
+                skipped.append(layer)
+                continue
+            found = await attempt(layer)
+            if found:
+                return self._served_answer(kind, cache_key, *found)
+        for layer in skipped:  # nothing else answered: try the skipped layers once before giving up
+            found = await attempt(layer)
+            if found:
+                return self._served_answer(kind, cache_key, *found)
+
+        if soft is not None:
+            layer, data, error = soft
+            for name in soft_layers:  # every layer that answered agrees: it really is empty/missing
+                self._breaker(name, kind).success()
+            if kind in ("listing", "search"):
+                self._refused_in_a_row = 0
+            if error is not None:
+                raise error
+            return self._served_answer(kind, cache_key, data, self._source_name(layer))
+
+        if kind in ("listing", "search") and statuses and all(code == 403 for code in statuses):
+            self._refused_in_a_row += 1
+            self._self_heal()
+        stale = self._cache.get_stale(cache_key, config.CACHE_STALE_MAX_SECONDS)
+        if stale is not None:
+            self._served["stale-cache"] = self._served.get("stale-cache", 0) + 1
+            return stale[0], "stale-cache"
+        detail = " | ".join(trail) or (f"no layer serves {kind} reads" if not order else "every layer skipped")
+        status = 429 if statuses and all(code == 429 for code in statuses) else (statuses[-1] if statuses else 502)
+        raise RedditAPIError(f"all layers failed: {detail}"[:900], status_code=status)
+
+    def _served_answer(self, kind: str, cache_key: str, data: Any, source: str) -> tuple[Any, str]:
+        if kind in ("listing", "search"):
+            self._refused_in_a_row = 0
+        self._cache.set(cache_key, (data, source))
+        self._served[source] = self._served.get(source, 0) + 1
+        return data, source
+
+    async def _read_layer(self, layer: str, kind: str, path: str, params: dict, raw: Optional[list] = None) -> Any:
+        """One read through one layer, no fallback. Raises RedditAPIError (404 = Reddit says it doesn't exist)."""
+        if layer == "graphql":
+            try:
+                return await self._graphql_read(kind, path, params, raw)
+            except GraphQLError as exc:
+                if exc.code == "hash-outdated":
+                    print(f"redapi: {exc}", flush=True)
+                raise RedditAPIError(str(exc), status_code=exc.status_code) from None
+        if layer == "web":
+            if not config.REDDIT_SESSION_COOKIE:
+                raise RedditAPIError("web: no session cookie configured", status_code=503)
+            data = await self._web_route(path, params, reddit_gql.parse_thread_path(path))
+            if data is None:
+                raise RedditAPIError(f"web: no page for {kind} reads", status_code=501)
+            return data
+        if layer == "json":
+            return await self._get_chain(path, params, counts=kind in ("listing", "search", "about"))
+        if layer == "official":
+            return await self._official_get(path, params)
+        raise RedditAPIError(f"unknown layer {layer}", status_code=500)
+
+    async def _graphql_read(self, kind: str, path: str, params: dict, raw: Optional[list]) -> Any:
+        if kind == "listing":
+            sub, sort = reddit_gql.parse_listing_path(path)
+            return await self._gql.listing(sub, sort, params, raw)
+        if kind == "search":
+            return await self._gql.search(path, params, raw)
+        if kind == "thread":
+            thread = reddit_gql.parse_thread_path(path)
+            return await self._gql.thread(thread["post_id"], thread["comment_id"], params, raw)
+        if kind == "by_id":
+            names = path[len("/by_id/"):].removesuffix(".json").split(",")
+            return await self._gql.by_id(names, raw)
+        if kind == "about":
+            return await self._gql.about(path.split("/")[2], raw)
+        raise GraphQLError(f"graphql: no query for {kind} reads", "error", 501)
+
+    async def _official_get(self, path: str, params: dict) -> Any:
+        """The official-API Worker (RedApi-compatible) through its /raw route, with RedApi's own key."""
+        if not config.OFFICIAL_API_URL:
+            raise RedditAPIError("official: OFFICIAL_API_URL not set", status_code=503)
+        key = os.environ.get("REDAPI_KEY", "")
+        try:
+            resp = await self._http.get(f"{config.OFFICIAL_API_URL}/raw{path}", params=params,
+                                        headers={"x-api-key": key, "Accept": "application/json"})
+        except RequestException as exc:
+            raise RedditAPIError(f"official: transport {type(exc).__name__}") from None
+        if resp.status_code == 200:
+            try:
+                return resp.json()
+            except ValueError:
+                raise RedditAPIError("official: 200 non-JSON") from None
+        detail = " ".join((resp.text or "")[:120].split())
+        raise RedditAPIError(f"official: {resp.status_code} {detail}".strip(), status_code=resp.status_code)
+
+    async def probe(self, layer: str, kind: str, path: str, params: dict, raw: bool = False) -> dict:
+        """One read through one layer, no cache, no breaker, no fallback: what /probe and /health?deep=1 report."""
+        captured: Optional[list] = [] if raw else None
+        started = time.monotonic()
+        out: dict[str, Any] = {"layer": layer, "kind": kind, "path": path}
+        try:
+            data = await self._read_layer(layer, kind, path, dict(params), captured)
+            verdict, reason = layers.check(kind, data)
+            out.update(ok=verdict == "ok", verdict=verdict, reason=reason or None, data=data)
+        except RedditAPIError as exc:
+            out.update(ok=False, verdict="error", status=exc.status_code, error=str(exc)[:300])
+        out["ms"] = int((time.monotonic() - started) * 1000)
+        if raw:
+            out["raw"] = captured
+        return out
 
     # ------------------------------------------------------------ web pages
 
     async def _web_get(self, url: str, params: Optional[dict] = None) -> str:
         """One signed-in page load. Raises RedditAPIError with the status (403 for the block page, 404 for a missing
-        page). A 429 waits for Retry-After once. Logs when the account's window runs low."""
+        page). A 429 waits for Retry-After once. Logs when the account's window runs low; at WEB_BUDGET_FLOOR left it
+        stops (429) so the next layer reads instead of running the account into Reddit's limit."""
+        if self._web_budget.exhausted():
+            raise RedditAPIError(f"web: page-load budget used up (resets in {self._web_budget.resets_in()} s)",
+                                 status_code=429)
+        wait = self._web_budget.wait_seconds()
+        if wait:
+            await asyncio.sleep(wait)
         for attempt in range(2):
             try:
                 # Redirects are followed (a post URL without its slug redirects to the full one); a login page means
@@ -360,6 +527,7 @@ class RedditClient:
                 raise RedditAPIError(f"web: transport {type(exc).__name__}") from None
             remaining = resp.headers.get("x-ratelimit-remaining")
             self._web_remaining = remaining
+            self._web_budget.update(resp.headers)
             try:
                 if remaining is not None and float(remaining) < 20:
                     print(f"redapi: web window low ({remaining} left, resets in {resp.headers.get('x-ratelimit-reset')} s)", flush=True)
@@ -398,28 +566,17 @@ class RedditClient:
         return True
 
     async def _web_route(self, path: str, params: dict, thread: Optional[dict]) -> Any:
-        """Post reads served from the website, or None to use the JSON chain (about, rules and anything else, which
-        Reddit still answers there). A refused listing/search counts toward the self-heal restart."""
-        try:
-            listing = reddit_web.parse_listing_path(path)
-            if listing is not None:
-                result = await self._web_listing(*listing, params)
-            elif thread is not None:
-                result = await self._web_thread(thread, params)
-            elif path.startswith("/by_id/"):
-                result = await self._web_by_id(path)
-            elif path in ("/search.json",) or re.match(r"^/r/[A-Za-z0-9_]+/search\.json$", path):
-                result = await self._web_search(path, params)
-            else:
-                return None
-        except RedditAPIError as exc:
-            if exc.status_code == 403 and thread is None:
-                self._refused_in_a_row += 1
-                self._self_heal()
-            raise
-        if thread is None:
-            self._refused_in_a_row = 0
-        return result
+        """Post reads served from the website, or None for reads it has no page for (about, rules, anything else)."""
+        listing = reddit_web.parse_listing_path(path)
+        if listing is not None:
+            return await self._web_listing(*listing, params)
+        if thread is not None:
+            return await self._web_thread(thread, params)
+        if path.startswith("/by_id/"):
+            return await self._web_by_id(path)
+        if path in ("/search.json",) or re.match(r"^/r/[A-Za-z0-9_]+/search\.json$", path):
+            return await self._web_search(path, params)
+        return None
 
     async def _web_listing(self, subreddit: str, sort: str, params: dict) -> Any:
         """Up to `limit` posts (≤ 100) from "more posts" pages (~24 each), starting after `after`."""
@@ -494,90 +651,12 @@ class RedditClient:
         found = await self._web_posts([h["id"] for h in hits[:limit]])
         return reddit_web.listing(found, None)
 
-    # --------------------------------------------------------- comment threads
-
-    async def _graphql(self, body: dict) -> Any:
-        """POST one persisted query to gql-fed.reddit.com with the app's token and headers. A refused or rate-limited
-        token is replaced once; an answer without a comment forest (upstream timeouts come back as null fields) is
-        asked again once. Raises _GraphQLFailed with a short reason."""
-        last = "no answer"
-        for attempt in range(2):
-            token = await self._get_token(force_refresh=attempt > 0 and last.startswith(("401", "403", "429")))
-            headers = {
-                **self._app_headers,
-                **self._session_headers,
-                "Authorization": f"Bearer {token.value}",
-                "Content-Type": "application/json; charset=UTF-8",
-            }
-            try:
-                resp = await self._http.post(reddit_gql.GQL_URL, headers=headers, data=json.dumps(body))
-            except RequestException as exc:
-                last = f"transport {type(exc).__name__}"
-                continue
-            remaining = resp.headers.get("x-ratelimit-remaining")
-            try:
-                if remaining is not None and float(remaining) < 5:
-                    self._token = None  # GraphQL allows ~600 queries per token; the next read gets a fresh one
-            except ValueError:
-                pass
-            if resp.status_code != 200:
-                snippet = " ".join(re.sub(r"<style.*?</style>|<[^>]*>", " ", resp.text or "", flags=re.S).split())
-                last = f"{resp.status_code} {snippet[:80]}".strip()
-                continue
-            try:
-                data = resp.json()
-            except ValueError:
-                last = "200 non-JSON body"
-                continue
-            if reddit_gql.comment_trees(data) is not None:
-                return data
-            errors = data.get("errors") if isinstance(data, dict) else None
-            codes = [((e or {}).get("extensions") or {}).get("code") or (e or {}).get("message") for e in errors or []]
-            last = f"no comments ({', '.join(str(c) for c in codes if c)[:80] or 'empty'})"
-        raise _GraphQLFailed(last)
-
-    async def _get_thread(self, path: str, params: dict, thread: dict, cache_key: str) -> Any:
-        """A comments route as Reddit's JSON shape, [postListing, commentListing]: the post from /by_id, the comments
-        from GraphQL's PostComments (Reddit's edge refuses the comments JSON routes for logged-out tokens). When GraphQL
-        fails, the old JSON route is tried as before. Neither ever counts toward the self-heal restart."""
-        post_id, comment_id = thread["post_id"], thread["comment_id"]
-        body = reddit_gql.request_body(reddit_gql.variables(post_id, comment_id, params))
-        post_result, gql_result = await asyncio.gather(
-            self._get_chain(f"/by_id/t3_{post_id}.json", {}, f"/by_id/t3_{post_id}.json?[]", counts=False),
-            self._graphql(body),
-            return_exceptions=True,
-        )
-        if isinstance(post_result, RedditAPIError):
-            raise post_result
-        if isinstance(post_result, BaseException):
-            raise RedditAPIError(f"post read failed: {type(post_result).__name__}")
-        children = ((post_result or {}).get("data") or {}).get("children") if isinstance(post_result, dict) else None
-        if not children:
-            raise RedditAPIError(f"post {post_id} not found", status_code=404)
-
-        if isinstance(gql_result, BaseException):
-            reason = str(gql_result) if isinstance(gql_result, _GraphQLFailed) else type(gql_result).__name__
-            try:
-                return await self._get_chain(path, params, cache_key, counts=False)
-            except RedditAPIError as exc:
-                raise RedditAPIError(f"graphql:{reason} | {exc}"[:600], status_code=exc.status_code) from None
-
-        post = children[0].get("data") or {}
-        comments = reddit_gql.comments_listing(reddit_gql.comment_trees(gql_result) or [], post)
-        if str(params.get("raw_json", "")) != "1":
-            _escape_bodies(comments)  # the JSON API escapes &, < and > in bodies unless raw_json=1
-        data = [post_result, comments]
-        self._cache.set(cache_key, data)
-        return data
-
     # ------------------------------------------------------- JSON API chain
 
-    async def _get_chain(self, path: str, params: dict, cache_key: str, counts: bool) -> Any:
-        """One JSON API read through the fallback tiers. `counts`: a refused read counts toward the self-heal restart
-        (listing/search/about reads only; never comments reads or the post read of a comments route)."""
-        cached = self._cache.get_fresh(cache_key, config.CACHE_TTL_SECONDS)
-        if cached is not None:
-            return cached
+    async def _get_chain(self, path: str, params: dict, counts: bool) -> Any:
+        """One JSON API read through the fallback tiers (the json layer). `counts`: a read refused on the oauth tier
+        gets one retry as a brand-new device (listing/search/about reads only; Reddit refuses comments reads on their
+        own, which says nothing about this instance)."""
 
         last_status = 502
         last_detail = "unknown error"
@@ -610,15 +689,12 @@ class RedditClient:
                     continue
 
                 if resp.status_code == 200:
-                    if tier["auth"] and counts:
-                        self._refused_in_a_row = 0
                     try:
                         data = resp.json()
                     except ValueError:
                         last_detail = f"{tier['name']} returned non-JSON body"
                         note(tier["name"], resp)
                         break  # don't retry a parse failure, just try next tier
-                    self._cache.set(cache_key, data)
                     return data
 
                 if resp.status_code == 429:
@@ -640,9 +716,6 @@ class RedditClient:
                         identity_reset = True
                         await self._reset_identity()
                         continue
-                    if tier["auth"] and counts:
-                        self._refused_in_a_row += 1
-                        self._self_heal()
                     break  # next tier, retrying here won't help
 
                 if 500 <= resp.status_code < 600:
@@ -657,11 +730,6 @@ class RedditClient:
                     f"{tier['name']} returned {resp.status_code}",
                     status_code=resp.status_code,
                 )
-
-        # every live tier exhausted -- last resort: stale cache
-        stale = self._cache.get_stale(cache_key, config.CACHE_STALE_MAX_SECONDS)
-        if stale is not None:
-            return stale
 
         raise RedditAPIError(f"all tiers failed: {' | '.join(trail) or last_detail}", status_code=last_status)
 

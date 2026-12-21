@@ -7,6 +7,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import no_network  # noqa: E402,F401  (blocks every HTTP request)
 
 import config  # noqa: E402
 import reddit_client  # noqa: E402

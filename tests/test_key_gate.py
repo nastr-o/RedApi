@@ -7,6 +7,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import no_network  # noqa: E402,F401  (blocks every HTTP request)
 
 try:
     from fastapi.testclient import TestClient
@@ -24,15 +27,25 @@ class KeyGate(unittest.TestCase):
             self.calls.append(path)
             return {"kind": "Listing", "data": {"children": []}}
 
-        self._get = main.reddit_client.get
-        main.reddit_client.get = fake_get
+        async def fake_get_with_source(path, params=None):
+            return await fake_get(path, params), "web"
+
+        async def fake_probe(layer, kind, path, params, raw=False):
+            self.calls.append(f"probe:{layer}")
+            return {"ok": True, "ms": 1}
+
+        self._get = main.reddit_client.get_with_source
+        main.reddit_client.get_with_source = fake_get_with_source
+        self._probe = main.reddit_client.probe
+        main.reddit_client.probe = fake_probe
         self._status = main.reddit_client.status
         main.reddit_client.status = lambda: {}
         self._key = os.environ.get("REDAPI_KEY")
         self.client = TestClient(main.app)
 
     def tearDown(self):
-        main.reddit_client.get = self._get
+        main.reddit_client.get_with_source = self._get
+        main.reddit_client.probe = self._probe
         main.reddit_client.status = self._status
         if self._key is None:
             os.environ.pop("REDAPI_KEY", None)
@@ -52,6 +65,7 @@ class KeyGate(unittest.TestCase):
         ok = self.client.get("/health?deep=1", headers={"x-api-key": "k" * 32})
         self.assertEqual(ok.status_code, 200)
         self.assertTrue(ok.json()["redditReadable"])
+        self.assertEqual(ok.json()["layerChecks"]["graphql"], {"ok": True, "ms": 1})
 
     def test_routes_need_the_key(self):
         os.environ["REDAPI_KEY"] = "k" * 32

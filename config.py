@@ -284,3 +284,47 @@ def android_app_headers() -> dict:
         "client-vendor-id": device_id,
         "X-Reddit-Device-Id": device_id,
     }
+
+
+# --- Reading layers (layers.py) ----------------------------------------------
+# Order in which post reads (listings, search, threads, posts by id) try the layers. Names: official, graphql, web,
+# json. Community about/rules keep their own order (layers.layer_order). Default: today's proven path (signed-in web
+# pages), with GraphQL reachable through /probe and /health?deep=1 only, until it has proved itself from Render.
+LAYERS = [n.strip() for n in os.environ.get("REDAPI_LAYERS", "web,json").split(",") if n.strip()]
+
+# A layer that fails this many reads in a row (per kind of read) is skipped for BREAKER_COOLDOWN seconds, then one read
+# tries it again.
+BREAKER_THRESHOLD = int(os.environ.get("REDAPI_BREAKER_THRESHOLD", "3"))
+BREAKER_COOLDOWN = float(os.environ.get("REDAPI_BREAKER_COOLDOWN", "900"))
+
+# Official-API layer: DemandLark's RedApi-compatible Worker (workers/reddit), reached with the same x-api-key
+# (REDAPI_KEY). Unset = the layer is off even if listed.
+OFFICIAL_API_URL = os.environ.get("OFFICIAL_API_URL", "").strip().rstrip("/")
+
+# GraphQL layer (gql_reader.py): anonymous app token, never the account.
+GQL_MAX_PAGES = 4  # feed pages per listing read (up to 50 posts each)
+GQL_MAX_SEARCH_PAGES = 5  # result pages per search read
+GQL_MAX_BY_ID = 25  # posts per /by_id read (one request)
+GQL_BUDGET_FLOOR = 10  # requests kept in reserve in the token's window: below it the next layer reads instead
+GQL_DEVICE_NAMES = ["samsung;SM-S921B", "samsung;SM-A556B", "Google;Pixel 8", "Google;Pixel 9 Pro", "OnePlus;CPH2581"]
+
+
+def _tls_profiles(wanted: list) -> list:
+    """The wanted curl_cffi impersonation targets this installed version knows (old versions lack the newer Safari
+    ones), else Chrome."""
+    try:
+        from curl_cffi.requests import BrowserType
+
+        known = {b.value for b in BrowserType}
+    except Exception:  # pragma: no cover - curl_cffi missing or changed
+        return ["chrome"]
+    found = [w for w in wanted if w in known]
+    return found or ["chrome"]
+
+
+# A 2026-11-29 fork reports Safari's handshake passing where others were refused; Chrome passed too on 2026-12-21.
+GQL_TLS_IMPERSONATE = _tls_profiles(["safari184", "safari180", "safari260", "safari184_ios"])
+
+# Web layer: page loads kept in reserve in the account's window (x-ratelimit-remaining); below it the next layer reads
+# instead, so a busy scan doesn't run the account into Reddit's limit.
+WEB_BUDGET_FLOOR = 15

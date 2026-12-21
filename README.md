@@ -134,3 +134,36 @@ only community `/about` and rules still answer. The normal website still serves 
 
 The account's web window is about 600 page loads per 10 minutes (`x-ratelimit-*` headers; `/health?deep=1` shows
 `webRateRemaining`). About/rules keep using the JSON route (with the cookie). Tests: `python -m unittest discover -s tests`.
+
+### Reading layers (2026-12-21)
+
+Reads go through independent layers, tried in order (`layers.py`); each fails for its own reasons, so one event rarely
+stops every read:
+
+| Layer | What it reads with | Serves |
+| --- | --- | --- |
+| `official` | DemandLark's official-API Worker (`OFFICIAL_API_URL`, same `x-api-key`) | everything it allows; off until Reddit grants access |
+| `graphql` | the Android app's GraphQL API with an anonymous token, no account (`gql_reader.py`, `reddit_gql.py`) | listings, search, threads, posts by id, community about |
+| `web` | Reddit's web pages, signed in as the throwaway account (main cookie, then the spare) | listings, search, threads, posts by id |
+| `json` | the JSON API tiers (oauth / www / old) | community about and rules, users, anything else; post reads only without a cookie |
+
+- **Order**: `REDAPI_LAYERS` (default `web,json`; e.g. `graphql,web,json`) for post reads. About and rules always go to
+  `json` first (exact 403/404 answers for private and banned communities), with `graphql` standing in for about.
+- **Skipping a failing layer**: 3 failed reads in a row (per layer and kind of read) skip that layer for 15 minutes,
+  then one read tries it again (`REDAPI_BREAKER_THRESHOLD`, `REDAPI_BREAKER_COOLDOWN`). When nothing else answers, the
+  skipped layers are tried anyway.
+- **Answers are checked**: a malformed answer counts as a failure and the next layer is asked. An empty listing or a
+  404 is checked against the next layer too: if that one has posts, the first layer counts a failure; if every layer
+  agrees, the empty answer (or 404) is returned.
+- **Budgets**: each layer follows Reddit's `x-ratelimit-*` headers, spaces reads out in the last 10% of the window and
+  stops at a floor (GraphQL 10 requests, web 15 page loads) so the next layer reads instead. No extra tokens or
+  accounts to get around a limit.
+- **Last resort**: the last good answer for the same request (up to 10 minutes old), then an error naming each layer's
+  failure. An outdated GraphQL query id is reported as `hash-outdated` (update `HASHES` in `reddit_gql.py`).
+- **Which layer answered**: every response has `x-redapi-source` (`graphql`, `web`, `web-spare`, `json`, `official`,
+  `+cache`, `stale-cache`). `/health?deep=1` adds `layerChecks` (each layer tried on its own; GraphQL always, even when
+  not in `REDAPI_LAYERS`), `onFallback`, `breakers`, `budgets` and `served` (reads per source since start).
+- **`/probe`** (key required): one read through one layer, no cache or fallback, e.g.
+  `/probe?layer=graphql&what=listing&sub=SaaS&sort=new&limit=25`, `what=search&q=…`, `what=thread&id=…`,
+  `what=by_id&ids=t3_a,t3_b`, `what=about&sub=…`; `&raw=1` adds GraphQL's own answers.
+- **Tests** never reach the network (`tests/no_network.py`); live checks go through the deployed service's `/probe`.
