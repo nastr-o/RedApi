@@ -3,8 +3,11 @@ in RedditClient.get_with_source (with fake layers; no network).
 Run: python -m unittest discover -s tests (from the repo root)."""
 
 import asyncio
+import importlib
+import os
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -147,13 +150,13 @@ class FakeLayers:
 
 class ChainTest(unittest.TestCase):
     def setUp(self):
-        self._saved = (config.LAYERS, config.REDDIT_SESSION_COOKIE, config.REDDIT_SESSION_COOKIE_SPARE)
-        config.LAYERS = ["graphql", "web", "json"]
+        self._saved = (config.LAYERS, config.REDDIT_SESSION_COOKIE, config.REDDIT_SESSION_COOKIE_SPARE, config.LAYERS_BY_KIND)
+        config.LAYERS, config.LAYERS_BY_KIND = ["graphql", "web", "json"], {}
         config.REDDIT_SESSION_COOKIE, config.REDDIT_SESSION_COOKIE_SPARE = "cookie", ""
         self.client = reddit_client.RedditClient()
 
     def tearDown(self):
-        config.LAYERS, config.REDDIT_SESSION_COOKIE, config.REDDIT_SESSION_COOKIE_SPARE = self._saved
+        config.LAYERS, config.REDDIT_SESSION_COOKIE, config.REDDIT_SESSION_COOKIE_SPARE, config.LAYERS_BY_KIND = self._saved
 
     def run_get(self, path="/r/SaaS/new", params=None):
         return asyncio.run(self.client.get_with_source(path, params or {"limit": 5}))
@@ -278,6 +281,21 @@ class ChainTest(unittest.TestCase):
             _, source = self.run_get(params={"limit": 5, "after": f"t3_{i}"})
             self.assertEqual(source, "web")
         self.assertEqual(self.client._breaker("old", "listing").failures, 0)
+
+    def test_default_order_per_kind(self):
+        # Without REDAPI_LAYERS: searches and threads try old.reddit first, listings and posts by id the new site.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("REDAPI_LAYERS")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            fresh = importlib.reload(config)
+            try:
+                self.assertEqual(fresh.LAYERS, ["old", "web", "json"])
+                self.assertEqual(fresh.LAYERS_BY_KIND, {"listing": ["web", "old", "json"], "by_id": ["web", "old", "json"]})
+            finally:
+                with mock.patch.dict(os.environ, {"REDAPI_LAYERS": "web,json"}):
+                    self.assertEqual(importlib.reload(config).LAYERS_BY_KIND, {}, "REDAPI_LAYERS alone sets every kind")
+        importlib.reload(config)
+        config.LAYERS, config.LAYERS_BY_KIND = ["graphql", "web", "json"], {}
+        config.REDDIT_SESSION_COOKIE, config.REDDIT_SESSION_COOKIE_SPARE = "cookie", ""
 
     def test_spare_session_is_named(self):
         self.client._on_spare = True

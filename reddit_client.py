@@ -496,9 +496,9 @@ class RedditClient:
         if not config.REDDIT_SESSION_COOKIE:
             raise RedditAPIError("old: no session cookie configured", status_code=503)
         budget = self._web_budgets["old"]
-        if kind != "search" and budget.remaining is not None and not budget.exhausted() and budget.resets_in() \
+        if kind not in ("search", "thread") and budget.remaining is not None and not budget.exhausted() and budget.resets_in() \
                 and budget.remaining < config.OLD_SEARCH_RESERVE:
-            raise RedditAPIError(f"old: last {int(budget.remaining)} page loads kept for searches "
+            raise RedditAPIError(f"old: last {int(budget.remaining)} page loads kept for searches and threads "
                                  f"(resets in {budget.resets_in()} s)", status_code=429)
 
         async def page(url: str, query: dict) -> str:

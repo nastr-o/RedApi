@@ -292,8 +292,8 @@ def android_app_headers() -> dict:
 # --- Reading layers (layers.py) ----------------------------------------------
 # Order in which post reads (listings, search, threads, posts by id) try the layers. Names: official, graphql, old, web,
 # json. Community about/rules keep their own order (layers.layer_order). Default (measured from Render 2026-12-21):
-# old.reddit first (listings 2x faster, threads 3x with twice the comments, search 1 page load instead of ~30 and the
-# time window honoured), the new site's pages as its fallback. GraphQL is refused from Render's address, so it is only
+# old.reddit first (threads 3x faster with twice the comments, search 1 page load instead of ~30 and the time window
+# honoured), the new site's pages as its fallback; listings and posts by id the other way round (LAYERS_BY_KIND below). GraphQL is refused from Render's address, so it is only
 # checked (/probe, /health?deep=1). REDAPI_LAYERS (and REDAPI_LAYERS_<KIND>) on Render override this.
 LAYERS = [n.strip() for n in os.environ.get("REDAPI_LAYERS", "old,web,json").split(",") if n.strip()]
 
@@ -339,12 +339,20 @@ OLD_THREAD_COMMENTS = 200  # comments asked for on a thread page
 OLD_MAX_SEARCH_PAGES = 2  # search result pages per read (up to 100 results each)
 OLD_MAX_TEXT_FILLS = 10  # thread pages loaded per listing read for self posts the subreddit search didn't have
 # old.reddit allows ~100 page loads per 10 minutes (the new site ~550). A search there costs 1 page load instead of ~30 on
-# the new site, a listing 2 instead of ~5: below this many left, only searches use old.reddit and the rest goes to web.
+# the new site, a listing 2 instead of ~5: below this many left, only searches and threads use old.reddit and the rest
+# goes to web.
 OLD_SEARCH_RESERVE = 30
 
 # Per kind of read, an order that overrides REDAPI_LAYERS, e.g. REDAPI_LAYERS_THREAD=web,old,graphql.
+# Default (unless REDAPI_LAYERS is set): listings and posts by id read the new site first. A real first scan from Render
+# (2026-12-21: 12 communities read 2-3 pages deep = 31 listing reads) used old.reddit's whole window ~70 s into it on
+# listings (2 page loads each plus thread pages for missing text), where it saves little; the new site's window is 5.5x
+# larger. old.reddit is kept for searches and threads, where one of its pages replaces ~30 and has twice the comments.
+_DEFAULT_LAYERS_BY_KIND = {"listing": "web,old,json", "by_id": "web,old,json"}
 LAYERS_BY_KIND = {
-    kind: [n.strip() for n in os.environ[f"REDAPI_LAYERS_{kind.upper()}"].split(",") if n.strip()]
+    kind: [n.strip() for n in value.split(",") if n.strip()]
     for kind in ("listing", "search", "thread", "by_id")
-    if os.environ.get(f"REDAPI_LAYERS_{kind.upper()}", "").strip()
+    for value in [os.environ.get(f"REDAPI_LAYERS_{kind.upper()}", "").strip()
+                  or ("" if os.environ.get("REDAPI_LAYERS", "").strip() else _DEFAULT_LAYERS_BY_KIND.get(kind, ""))]
+    if value
 }

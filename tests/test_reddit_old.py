@@ -220,5 +220,8 @@ class SearchReserve(unittest.TestCase):
             self.assertEqual(loaded, [])
             data = asyncio.run(client._read_layer("old", "search", "/search.json", {"q": "crm", "limit": 2}))
             self.assertEqual(len(data["data"]["children"]), 2)
+            # Threads keep old.reddit too (one page, twice the comments).
+            client._web_get = lambda url, params=None: asyncio.sleep(0, THREAD)
+            asyncio.run(client._read_layer("old", "thread", "/comments/aaa111.json", {}))
         finally:
             config.REDDIT_SESSION_COOKIE = saved

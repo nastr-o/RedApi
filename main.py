@@ -111,15 +111,21 @@ async def health(deep: bool = False):
     except RedditAPIError as exc:
         readable, detail, source = False, str(exc)[:300], None
     checks = await _layer_checks()
-    primary = next((n for n in config.LAYERS_BY_KIND.get("listing", config.LAYERS) if n in checks), None)
+    # The first layer for each kind of post read (listings and searches may start at different ones).
+    primaries = []
+    for kind in ("listing", "search", "thread", "by_id"):
+        first = next((n for n in config.LAYERS_BY_KIND.get(kind, config.LAYERS) if n in checks), None)
+        if first and first not in primaries:
+            primaries.append(first)
+    failing = [n for n in primaries if not checks[n]["ok"] and not checks[n].get("rateLimited")]
     return {
         "status": "ok",
         "redditReadable": readable,
         "detail": detail,
         "servedBy": source,
-        # Readable, but not through the first layer in REDAPI_LAYERS: a fallback is carrying the reads.
-        # The first layer is failing (not just out of its request window for a few minutes): a fallback carries reads.
-        "onFallback": bool(readable and primary and not checks[primary]["ok"] and not checks[primary].get("rateLimited")),
+        # A first layer is failing (not just out of its request window for a few minutes): a fallback carries reads.
+        "onFallback": bool(readable and failing),
+        "fallbackFor": failing,
         "layerChecks": checks,
         **reddit_client.status(),
     }
